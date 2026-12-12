@@ -3080,6 +3080,7 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
   function disconnectOnline() {
     const session=online;online=null;
     if(session){clearTimeout(session.failTimer);clearTimeout(session.retryTimer);clearInterval(session.heartbeatTimer);document.removeEventListener('visibilitychange',session.onVisible);session.sim?.stop();for(const id of [...session.links.keys()])closeOnlinePeer(session,id);try{session.ws?.close();}catch(_){}}
+    onlineClearPairStats();onlineNetStats.mode='ws';
     $('onlineButton').disabled=false;$('onlineButton').textContent='加入联机';
     $('cancelOnline').hidden=true;$('roomBadge').hidden = true;$('connectionExit').hidden=true;
     $('timerLabel').textContent = '剩余时间';
@@ -3253,16 +3254,35 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
     }
   }
   const onlineCurrent=session=>online===session;
+  const onlineNetStats=window.__orbitNetStats={mode:'ws',selectedPairType:null,localCandidateType:null,remoteCandidateType:null,rttMs:null,peerId:null,connectionState:null,iceConnectionState:null,updatedAt:Date.now()};
+  function onlineClearPairStats(){Object.assign(onlineNetStats,{selectedPairType:null,localCandidateType:null,remoteCandidateType:null,rttMs:null,peerId:null,connectionState:null,iceConnectionState:null,updatedAt:Date.now()});}
+  function onlineSetMode(session,mode){session.mode=mode;if(onlineCurrent(session)){onlineNetStats.mode=mode==='ws'?'ws':'p2p';onlineNetStats.updatedAt=Date.now();}}
+  function onlinePeerStats(session,id,link){
+    clearTimeout(link.statsTimer);const epoch=link.statsEpoch=(link.statsEpoch||0)+1,pc=link.pc;
+    const current=()=>onlineCurrent(session)&&session.links.get(id)===link&&link.statsEpoch===epoch;
+    const connected=()=>!['disconnected','failed','closed'].includes(pc.connectionState)&&!['disconnected','failed','closed'].includes(pc.iceConnectionState)&&(pc.connectionState==='connected'||['connected','completed'].includes(pc.iceConnectionState));
+    if(!current())return;
+    if(!connected()){if(onlineNetStats.peerId===id)onlineClearPairStats();return;}
+    const sample=async()=>{if(!current()||!connected())return;try{
+      const reports=await pc.getStats();if(!current()||!connected())return;
+      let pair=null;reports.forEach(r=>{if(r.type==='candidate-pair'&&(r.selected||r.nominated&&r.state==='succeeded')&&(!pair||r.selected))pair=r;});
+      const type=r=>['host','srflx','relay','prflx'].includes(r?.candidateType)?r.candidateType:null;
+      const local=type(reports.get(pair?.localCandidateId)),remote=type(reports.get(pair?.remoteCandidateId));
+      Object.assign(onlineNetStats,{selectedPairType:local&&remote?local+'-'+remote:null,localCandidateType:local,remoteCandidateType:remote,rttMs:Number.isFinite(pair?.currentRoundTripTime)?pair.currentRoundTripTime*1000:null,peerId:id,connectionState:pc.connectionState,iceConnectionState:pc.iceConnectionState,updatedAt:Date.now()});
+    }catch(_){}if(current()&&connected())link.statsTimer=setTimeout(sample,2000);};
+    void sample();
+  }
   function onlineSend(channel,data){try{if(channel?.readyState!==1&&channel?.readyState!=='open')return false;channel.send(JSON.stringify(data));return true;}catch(_){return false;}}
   function onlineSignal(session,to,data){return onlineCurrent(session)&&onlineSend(session.ws,{t:'signal',to,data});}
   function onlineSignature(session){return JSON.stringify([session.hostId,[...session.peers].sort()]);}
   function closeOnlinePeer(session,id){
     const link=session.links.get(id);if(!link)return;
-    session.links.delete(id);clearTimeout(link.timer);
+    session.links.delete(id);clearTimeout(link.timer);clearTimeout(link.iceTimer);clearTimeout(link.statsTimer);link.statsEpoch=(link.statsEpoch||0)+1;link.outICE.length=0;
+    if(onlineNetStats.peerId===id)onlineClearPairStats();
     try{link.dc?.close();}catch(_){}try{link.pc.close();}catch(_){}
   }
   function onlineDCHealthy(session){const link=session.links.get(session.hostId);return link?.dc?.readyState==='open'&&performance.now()-(link.lastState||0)<2500;}
-  function onlineServerMode(session){session.mode='ws';session.resetSnapshotBaseline=true;session.forceInput=true;session.lastSend=-Infinity;}
+  function onlineServerMode(session){onlineSetMode(session,'ws');session.resetSnapshotBaseline=true;session.forceInput=true;session.lastSend=-Infinity;}
   function onlineP2PFail(session,peerId){
     if(!onlineCurrent(session))return;
     session.failedSignature=onlineSignature(session);
@@ -3307,7 +3327,7 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
         if(session.mode!=='host'){
           // 信令重连中暂不接管，等 welcome 后重放 open。
           if(!onlineSend(session.ws,{t:'p2p',on:true}))return;
-          session.mode='host';session.resetSnapshotBaseline=true;session.sim.start();session.forceInput=true;sendOnlineInput(performance.now());
+          onlineSetMode(session,'host');session.resetSnapshotBaseline=true;session.sim.start();session.forceInput=true;sendOnlineInput(performance.now());
         }
         onlineBroadcast(session);
       }
@@ -3317,7 +3337,7 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
       if(session.isHost){if(data.t==='input')session.sim?.inputFrom(id,data);}
       else if(id===session.hostId&&data.t==='state'){
         const oldMode=session.mode;if(oldMode!=='dc')session.resetSnapshotBaseline=true;
-        if(applySnapshot(data,'dc')){link.lastState=performance.now();clearTimeout(link.timer);session.mode='dc';session.forceInput=true;if(oldMode!=='dc')sendOnlineInput(performance.now());}
+        if(applySnapshot(data,'dc')){link.lastState=performance.now();clearTimeout(link.timer);onlineSetMode(session,'dc');session.forceInput=true;if(oldMode!=='dc')sendOnlineInput(performance.now());}
       }
     }catch(_){}};
     dc.onclose=dc.onerror=()=>{if(!current())return;onlineP2PFail(session,id);};
@@ -3325,13 +3345,23 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
   }
   function onlineMakePeer(session,id,key){
     closeOnlinePeer(session,id);
-    const pc=new RTCPeerConnection({iceServers:[{urls:'stun:stun.l.google.com:19302'},{urls:'stun:stun1.l.google.com:19302'}]});
-    const link={pc,key:key||session.clientId+':'+(++session.offerSeq),dc:null,ice:[],lastState:0,timer:null};session.links.set(id,link);
+    // 小候选池提前收集，4 兼顾建链速度和多 peer 的资源开销；保留全部候选类型。
+    const pc=new RTCPeerConnection({iceTransportPolicy:'all',iceCandidatePoolSize:4,iceServers:[{urls:'stun:stun.l.google.com:19302'},{urls:'stun:stun1.l.google.com:19302'}]});
+    const link={pc,key:key||session.clientId+':'+(++session.offerSeq),dc:null,ice:[],outICE:[],iceTimer:null,iceReady:false,statsTimer:null,statsEpoch:0,lastState:0,timer:null};session.links.set(id,link);
     const pending=session.pendingICE.get(id);session.pendingICE.delete(id);if(pending)link.ice=pending.filter(v=>!v.key||v.key===link.key).map(v=>v.candidate);
     const current=()=>onlineCurrent(session)&&session.links.get(id)===link;
-    pc.onicecandidate=event=>{if(!current()||!event.candidate)return;try{onlineSignal(session,id,{kind:'ice',key:link.key,candidate:event.candidate.toJSON()});}catch(_){}};
+    const sendICE=candidate=>{if(current())onlineSignal(session,id,{kind:'ice',key:link.key,candidate});};
+    const flushICE=()=>{clearTimeout(link.iceTimer);link.iceTimer=null;if(!current()){link.outICE.length=0;return;}link.iceReady=true;for(const candidate of link.outICE.splice(0))sendICE(candidate);};
+    // ICE 默认 type preference 为 host > srflx > relay；不改写 priority，最终由 ICE 选择候选对。
+    // host（包括 mDNS）立即发送；其余最多等 300ms，首个 host 或收集结束即按序刷出。
+    pc.onicecandidate=event=>{if(!current())return;if(!event.candidate){flushICE();return;}try{
+      const candidate=event.candidate.toJSON(),host=event.candidate.type==='host'||/\btyp host\b/.test(candidate.candidate||'');
+      if(host){sendICE(candidate);flushICE();}else if(link.iceReady)sendICE(candidate);
+      else{link.outICE.push(candidate);if(link.iceTimer===null)link.iceTimer=setTimeout(flushICE,300);}
+    }catch(_){}};
     pc.ondatachannel=event=>{if(current())onlineAttachDC(session,id,link,event.channel);};
-    pc.onconnectionstatechange=()=>{if(current()&&['failed','closed'].includes(pc.connectionState))onlineP2PFail(session,id);};
+    pc.onconnectionstatechange=()=>{if(!current())return;onlinePeerStats(session,id,link);if(['failed','closed'].includes(pc.connectionState))onlineP2PFail(session,id);};
+    pc.oniceconnectionstatechange=()=>{if(current())onlinePeerStats(session,id,link);};
     // 房主建链超时与收到 p2p-fail 同样处理，全房回退。
     link.timer=setTimeout(()=>{if(current())onlineP2PFail(session,id);},5000);
     return link;
@@ -3375,7 +3405,7 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
         await onlineFlushICE(session,from,link);
       }else if(data.kind==='ice'){
         if(from!==session.hostId&&!session.peers.has(from))return;
-        if(!link||data.key&&data.key!==link.key){const pending=session.pendingICE.get(from)||[];pending.push(data);session.pendingICE.set(from,pending.slice(-64));return;}
+        if(!link||data.key&&data.key!==link.key){const pending=session.pendingICE.get(from)||[];pending.push(data);session.pendingICE.set(from,pending);return;}
         link.ice.push(data.candidate);if(link.pc.remoteDescription)await onlineFlushICE(session,from,link);
       }
     }catch(_){if(onlineCurrent(session)&&link&&session.links.get(from)===link)onlineP2PFail(session,from);}
