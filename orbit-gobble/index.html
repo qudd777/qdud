@@ -1036,6 +1036,10 @@ body[data-theme="ocean"] .skin-preview{background-image:radial-gradient(circle a
     <button id="startButton" class="primary">出发，开吃！</button>
     <div class="online-box">
       <div style="font-weight:800">🌐 多人联机</div>
+      <div class="duration-picker online-modes" role="group" aria-label="联机模式">
+        <button type="button" data-online-mode="lan" aria-pressed="false">局域网直连</button>
+        <button type="button" data-online-mode="net" aria-pressed="false">互联网联机</button>
+      </div>
       <div class="online-row">
         <input id="roomCode" maxlength="8" placeholder="房间码，如 ABC123" aria-label="联机房间码" autocomplete="off" spellcheck="false" autocapitalize="characters">
         <button id="onlineButton">加入联机</button>
@@ -3093,7 +3097,7 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
     const reconnecting=online.state==='reconnecting';
     $('roomBadge').dataset.state=online.state;
     $('roomBadge').style.setProperty('--reconnect-opacity',String(Math.max(.62,1-(online.retryCount||0)*.06)));
-    $('roomBadge').textContent=reconnecting?'🌐 连接中断，正在重连…':`🌐 ${online.room} · ${online.humans||1} 位玩家 · 已连接`;
+    $('roomBadge').textContent=online.lanFailed?'局域网直连失败，请确认同一 WiFi':reconnecting?'🌐 连接中断，正在重连…':`🌐 ${online.roomDisplay||online.room} · ${online.humans||1} 位玩家 · 已连接`;
     $('connectionExit').hidden=!reconnecting;
   }
   // 联机字段归一化：服务器只决定质量和外观，位置另做预测与插值。
@@ -3214,11 +3218,11 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
       $('name').blur();$('roomCode').blur();
       $('startScreen').hidden=true;$('pauseScreen').hidden=true;$('endScreen').hidden=true;
       $('ambient').hidden=true;$('hud').hidden=false;
-      $('timerLabel').textContent='房间 '+online.room;$('roomBadge').hidden=false;
+      $('timerLabel').textContent='房间 '+(online.roomDisplay||online.room);$('roomBadge').hidden=false;
       $('pauseButton').textContent='⌂';$('pauseButton').setAttribute('aria-label','返回联机大厅');
       previousFrame=performance.now();accumulator=0;rankElapsed=.5;tone('start');syncBgm();
       $('cancelOnline').hidden=true;
-      connectionStatus('已连接房间 '+online.room,'connected');
+      online.lanFailed=false;connectionStatus('已连接房间 '+(online.roomDisplay||online.room),'connected');
     }
     if(resuming){online.forceInput=true;sendOnlineInput(now);}
     updateRoomBadge();return true;
@@ -3266,15 +3270,16 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
     const session=online,node=$('netLatency');let text='';
     if(session){
       const guests=session.isHost?[...session.links.values()].filter(l=>l.dc?.readyState==='open'):[];
+      const label=session.modeChoice==='lan'?'局域网直连':'互联网';
       if(session.isHost&&!guests.length){
-        const rtt=session.wsRttMs;
-        text='房主·等待'+(Number.isFinite(rtt)?' '+Math.round(rtt)+'ms':'');
+        const rtt=session.modeChoice==='lan'?null:session.wsRttMs;
+        text=label+'·等待'+(Number.isFinite(rtt)?' '+Math.round(rtt)+'ms':'');
         onlineNetStats.rttMs=Number.isFinite(rtt)?rtt:null;
       }else{
         const direct=session.mode==='dc'||session.mode==='host';
         let rtt=direct?onlineNetStats.rttMs:session.wsRttMs;
         if(direct&&session.isHost){const values=guests.map(l=>l.rttMs).filter(Number.isFinite);rtt=values.length?Math.max(...values):session.wsRttMs;}
-        text=(direct?'直连':'服务器')+(Number.isFinite(rtt)?' '+Math.round(rtt)+'ms':'');
+        text=label+(Number.isFinite(rtt)?' '+Math.round(rtt)+'ms':'');
         if(!direct)onlineNetStats.rttMs=Number.isFinite(rtt)?rtt:null;
       }
     }
@@ -3283,7 +3288,7 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
   function onlineResetRetry(session){clearTimeout(session.p2pRetryTimer);session.p2pRetryTimer=null;session.p2pRetryStep=0;session.failedSignature=null;}
   function onlineScheduleRetry(session){
     if(!onlineCurrent(session)||session.isHost||!session.hostId||session.p2pRetryTimer)return;
-    const signature=onlineSignature(session),delay=[6000,15000,30000,60000][Math.min(session.p2pRetryStep||0,3)];
+    const signature=onlineSignature(session),delay=(session.modeChoice==='lan'?[3000,6000,12000,30000]:[6000,15000,30000,60000])[Math.min(session.p2pRetryStep||0,3)];
     session.p2pRetryStep=(session.p2pRetryStep||0)+1;
     session.p2pRetryTimer=setTimeout(()=>{session.p2pRetryTimer=null;
       if(!onlineCurrent(session)||signature!==onlineSignature(session)||session.isHost||onlineDCHealthy(session))return;
@@ -3318,9 +3323,19 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
   }
   function onlineDCHealthy(session){const link=session.links.get(session.hostId);return link?.dc?.readyState==='open'&&performance.now()-(link.lastState||0)<2500;}
   function onlineServerMode(session){onlineSetMode(session,'ws');onlineSend(session.ws,{t:'baseline'});session.resetSnapshotBaseline=true;session.forceInput=true;session.lastSend=-Infinity;}
+  const LAN_FAIL_TEXT='局域网直连失败：请确认两台设备连接同一 WiFi 后重试，或切换「互联网联机」。';
   function onlineP2PFail(session,peerId){
     if(!onlineCurrent(session))return;
     session.failedSignature=onlineSignature(session);
+    if(session.modeChoice==='lan'){
+      closeOnlinePeer(session,peerId||session.hostId);
+      if(!session.isHost){
+        session.lanFailed=true;updateRoomBadge();
+        connectionStatus(LAN_FAIL_TEXT,'error');
+        onlineScheduleRetry(session);
+      }
+      return;
+    }
     if(session.isHost){
       if(session.mode==='host'){
         for(const id of session.peers)onlineSignal(session,id,{kind:'p2p-off'});
@@ -3341,6 +3356,11 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
     session.sim?.stop();session.sim=null;
     for(const id of [...session.links.keys()])closeOnlinePeer(session,id);
     session.pendingICE.clear();session.p2pOffPending=false;session.failHostPending=null;session.hostId=hostId;session.isHost=typeof isHost==='boolean'?isHost:hostId===session.clientId;session.failedSignature=null;
+    if(session.modeChoice==='lan'){
+      if(session.isHost)onlineStartLanHost(session);
+      else onlineSetMode(session,'ws');
+      sendOnlineInput(performance.now());return true;
+    }
     onlineServerMode(session);sendOnlineInput(performance.now());return true;
   }
   function onlineBroadcast(session){
@@ -3349,6 +3369,13 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
       applySnapshot(session.sim.snapshotFor(session.clientId,session.resetSnapshotBaseline),'host');
       for(const [id,link] of session.links){if(link.dc?.readyState==='open'&&link.dc.bufferedAmount<=256*1024){if(onlineSend(link.dc,session.sim.snapshotFor(id,link.fullSnapshot)))link.fullSnapshot=false;}}
     }catch(_){}
+  }
+  function onlineStartLanHost(session){
+    onlineEnsureSim(session);
+    onlineSetMode(session,'host');session.resetSnapshotBaseline=true;
+    onlineSend(session.ws,{t:'p2p',on:true}); // 停服务器广播: 局域网模式游戏数据只走直连
+    session.sim.start();session.forceInput=true;session.lastSend=-Infinity;
+    sendOnlineInput(performance.now());onlineBroadcast(session);
   }
   function onlineEnsureSim(session){
     if(!session.sim)session.sim=createHostSim(session.lastRawSnapshot,session.clientId,session.lastSelfEntry,onlineAppearance(),()=>onlineBroadcast(session));
@@ -3382,11 +3409,12 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
   function onlineMakePeer(session,id,key){
     closeOnlinePeer(session,id);
     // 小候选池提前收集；保留 ICE 默认候选优先级。
-    const pc=new RTCPeerConnection({iceTransportPolicy:'all',iceCandidatePoolSize:2,iceServers:[{urls:'stun:stun.miwifi.com:3478'},{urls:'stun:stun.qq.com:3478'},{urls:'stun:stun.chat.bilibili.com:3478'}]});
+    const lan=session.modeChoice==='lan';
+    const pc=new RTCPeerConnection(lan?{iceTransportPolicy:'all',iceCandidatePoolSize:0,iceServers:[]}:{iceTransportPolicy:'all',iceCandidatePoolSize:2,iceServers:[{urls:'stun:stun.miwifi.com:3478'},{urls:'stun:stun.qq.com:3478'},{urls:'stun:stun.chat.bilibili.com:3478'}]});
     const link={pc,key:key||session.clientId+':'+(++session.offerSeq),dc:null,ice:[],fullSnapshot:true,statsTimer:null,statsEpoch:0,lastState:0,timer:null};session.links.set(id,link);
     const pending=session.pendingICE.get(id);session.pendingICE.delete(id);if(pending)link.ice=pending.filter(v=>!v.key||v.key===link.key).map(v=>v.candidate);
     const current=()=>onlineCurrent(session)&&session.links.get(id)===link;
-    const sendICE=candidate=>{if(current())onlineSignal(session,id,{kind:'ice',key:link.key,candidate});};
+    const sendICE=candidate=>{if(session.modeChoice==='lan'&&candidate&&!String(candidate.candidate||'').includes(' typ host'))return;if(current())onlineSignal(session,id,{kind:'ice',key:link.key,candidate});};
     // 纯 trickle：所有候选产生后立即发送，不改写 priority。
     pc.onicecandidate=event=>{if(!current()||!event.candidate)return;try{sendICE(event.candidate.toJSON());}catch(_){}};
     pc.ondatachannel=event=>{if(current())onlineAttachDC(session,id,link,event.channel);};
@@ -3417,14 +3445,14 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
     try{
       if(data.kind==='p2p-fail'){if(session.isHost&&session.peers.has(from))onlineP2PFail(session,from);return;}
       if(data.kind==='p2p-off'){
-        if(!session.isHost&&from===session.hostId){if(session.mode==='ws'&&session.p2pRetryTimer&&!session.links.has(from))return;session.failedSignature=onlineSignature(session);closeOnlinePeer(session,from);onlineServerMode(session);onlineScheduleRetry(session);sendOnlineInput(performance.now());}return;
+        if(!session.isHost&&from===session.hostId){if(session.modeChoice==='lan')return;if(session.mode==='ws'&&session.p2pRetryTimer&&!session.links.has(from))return;session.failedSignature=onlineSignature(session);closeOnlinePeer(session,from);onlineServerMode(session);onlineScheduleRetry(session);sendOnlineInput(performance.now());}return;
       }
       if(data.kind==='p2p-retry'){if(!session.isHost&&from===session.hostId&&!session.p2pRetryTimer&&!session.failedSignature){onlineOffer(session);}return;}
       if(typeof RTCPeerConnection!=='function')return;
       if(data.kind==='offer'){
         if(!session.isHost||!session.peers.has(from)||!data.key)return;
         const previousOffer=session.offerTimes.get(from),now=performance.now();
-        if(previousOffer&&(previousOffer.key===data.key||now-previousOffer.time<5000))return;
+        if(previousOffer&&(previousOffer.key===data.key||now-previousOffer.time<2500))return;
         session.offerTimes.set(from,{key:data.key,time:now});session.failedSignature=null;
         onlineEnsureSim(session);session.sim.addPeer(from,data.seed);link=onlineMakePeer(session,from,data.key);
         await link.pc.setRemoteDescription(data.sdp);if(!onlineCurrent(session)||session.links.get(from)!==link)return;
@@ -3439,6 +3467,7 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
       }else if(data.kind==='ice'){
         if(from!==session.hostId&&!session.peers.has(from))return;
         if(!link||data.key&&data.key!==link.key){const pending=session.pendingICE.get(from)||[];pending.push(data);session.pendingICE.set(from,pending);return;}
+        if(session.modeChoice==='lan'&&data.candidate&&!String(data.candidate.candidate||'').includes(' typ host'))return;
         link.ice.push(data.candidate);if(link.pc.remoteDescription)await onlineFlushICE(session,from,link);
       }
     }catch(_){if(onlineCurrent(session)&&link&&session.links.get(from)===link)onlineP2PFail(session,from);}
@@ -3453,16 +3482,20 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
   function startOnline() {
     if(online&&!online.hasSnapshot)return;
     stopBgm();unlockAudio();rememberPlayer();disconnectOnline();
-    const room=($('roomCode').value.trim().toUpperCase().replace(/[^A-Z0-9]/g,'')||'LOBBY').slice(0,8);
-    $('roomCode').value=room;settings.set('room',room);
-    connectionStatus('正在连接房间 '+room+'…','connecting');
+    const entered=($('roomCode').value.trim().toUpperCase().replace(/[^A-Z0-9]/g,'')||'LOBBY').slice(0,8);
+    const modeChoice=onlineMode;
+    const room=modeChoice==='lan'?('L'+entered).slice(0,8):entered;
+    $('roomCode').value=entered;settings.set('room',entered);settings.set('onlineMode',modeChoice);
+    connectionStatus('正在连接房间 '+entered+'…','connecting');
     $('onlineButton').disabled=true;$('onlineButton').textContent='连接中…';$('cancelOnline').hidden=false;
     if(typeof WebSocket!=='function'){
       disconnectOnline();connectionStatus('当前浏览器不支持联机连接，请换浏览器或先玩单机。','error');return;
     }
-    const session={base:ONLINE_BASE,room,clientId:null,ws:null,hostId:null,isHost:false,peers:new Set(),links:new Map(),pendingICE:new Map(),offerTimes:new Map(),offerSeq:0,sim:null,mode:'ws',failedSignature:null,splitQueued:0,ejectQueued:false,lastSend:-Infinity,humans:1,hasSnapshot:false,state:'connecting',lastSnapshot:0,lastHeartbeat:performance.now(),retryCount:0,seq:0,lastAckSeq:0};
+    const session={base:ONLINE_BASE,room,roomDisplay:entered,modeChoice,clientId:null,ws:null,hostId:null,isHost:false,peers:new Set(),links:new Map(),pendingICE:new Map(),offerTimes:new Map(),offerSeq:0,sim:null,mode:'ws',failedSignature:null,splitQueued:0,ejectQueued:false,lastSend:-Infinity,humans:1,hasSnapshot:false,state:'connecting',lastSnapshot:0,lastHeartbeat:performance.now(),retryCount:0,seq:0,lastAckSeq:0};
     online=session;
-    const failAfter=ms=>{clearTimeout(session.failTimer);session.failTimer=setTimeout(()=>{if(!onlineCurrent(session)||session.hasSnapshot)return;disconnectOnline();connectionStatus('连接超时，请重试；也可以先玩单机。','error');},ms);};
+    const failAfter=ms=>{clearTimeout(session.failTimer);session.failTimer=setTimeout(()=>{if(!onlineCurrent(session)||session.hasSnapshot)return;
+      if(session.modeChoice==='lan'){session.lanFailed=true;connectionStatus(LAN_FAIL_TEXT,'error');failAfter(30000);return;}
+      disconnectOnline();connectionStatus('连接超时，请重试；也可以先玩单机。','error');},ms);};
     failAfter(20000);
     const connect=()=>{
       if(!onlineCurrent(session))return;
@@ -3489,7 +3522,7 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
             if(data.clientId===undefined)return;
             session.clientId=data.clientId;session.retryCount=0;
             if(data.selfId!==undefined)session.selfId=data.selfId;
-            if(data.room!==undefined&&data.room!==session.room){session.room=data.room;$('roomCode').value=data.room;settings.set('room',data.room);updateRoomBadge();}
+            if(data.room!==undefined&&data.room!==session.room){session.room=data.room;updateRoomBadge();}
             session.welcomeTick=data.tick;
             onlineHostChanged(session,data.hostId,typeof data.isHost==='boolean'?data.isHost:data.hostId===session.clientId);
             const oldPeers=JSON.stringify([...session.peers].sort());
@@ -3499,8 +3532,9 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
             if(!session.isHost&&session.failHostPending===session.hostId&&onlineSignal(session,session.hostId,{kind:'p2p-fail'}))session.failHostPending=null;
             if(session.mode==='host')onlineSend(ws,{t:'p2p',on:true});
             if(session.mode==='dc'&&!onlineDCHealthy(session)){closeOnlinePeer(session,session.hostId);onlineServerMode(session);}
-            if(session.mode==='ws'){session.resetSnapshotBaseline=true;onlineSend(ws,{t:'baseline'});}
+            if(session.mode==='ws'&&session.modeChoice!=='lan'){session.resetSnapshotBaseline=true;onlineSend(ws,{t:'baseline'});}
             session.forceInput=true;session.lastSend=-Infinity;sendOnlineInput(performance.now());
+            session.pingTS=Date.now();onlineSend(ws,{t:'ping',ts:session.pingTS});
             if(!session.hasSnapshot){connectionStatus('已连接，正在同步星球地图…','connecting');if(!session.welcomeExtended){session.welcomeExtended=true;failAfter(15000);}}
             if(session.hasSnapshot&&session.mode!=='ws'){session.state='connected';updateRoomBadge();}
             if(oldPeers!==JSON.stringify([...session.peers].sort()))session.failedSignature=null;
@@ -3509,6 +3543,7 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
           }else if(data.t==='ack'){
             session.lastAckSeq=Math.max(session.lastAckSeq,Number.isFinite(data.ack)?data.ack:session.lastAckSeq,Number.isFinite(data.seq)?data.seq:session.lastAckSeq);
           }else if(data.t==='p2p'){
+            if(session.modeChoice==='lan')return;
             if(session.isHost||data.hostId!==session.hostId)return;
             if(data.on===true){
               if(session.mode==='ws'&&!onlineDCHealthy(session)&&!session.links.has(session.hostId))void onlineOffer(session);
@@ -3528,6 +3563,7 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
           }else if(data.t==='signal'){
             void onlineHandleSignal(session,data.from,data.data);
           }else if(data.t==='state'){
+            if(session.modeChoice==='lan')return;
             if(session.mode==='host')return;
             if(session.mode==='dc'){if(onlineDCHealthy(session))return;onlineP2PFail(session,session.hostId);}
             applySnapshot(data,'ws');
@@ -3554,6 +3590,17 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
       if(session.mode==='ws'&&performance.now()-session.lastHeartbeat>4000)session.retryWS?.();
     },500);
   }
+  let onlineMode=settings.get('onlineMode')==='lan'?'lan':'net';
+  function renderOnlineMode(){
+    for(const btn of document.querySelectorAll('[data-online-mode]')){
+      const selected=btn.dataset.onlineMode===onlineMode;
+      btn.classList.toggle('is-selected',selected);
+      btn.setAttribute('aria-pressed',String(selected));
+    }
+  }
+  for(const btn of document.querySelectorAll('[data-online-mode]'))
+    btn.addEventListener('click',()=>{onlineMode=btn.dataset.onlineMode;settings.set('onlineMode',onlineMode);renderOnlineMode();});
+  renderOnlineMode();
   $('onlineButton').addEventListener('click',startOnline);
   $('cancelOnline').addEventListener('click',()=>{disconnectOnline();connectionStatus('已取消连接，随时可以重新加入。');});
   $('connectionExit').addEventListener('click',mainMenu);
@@ -3561,7 +3608,9 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
   // 30Hz 常规发送，转向和动作立即发送；不可用时动作回队。
   function sendOnlineInput(now) {
     if(!online||online.clientId===null)return;
-    const session=online,move=!document.hidden?movement():{x:0,y:0};
+    const session=online;
+    if(session.modeChoice==='lan'&&session.mode!=='host'&&session.mode!=='dc')return;
+    const move=!document.hidden?movement():{x:0,y:0};
     const ejectHeld=spores.size>0,changed=Math.hypot(move.x-(session.sentX||0),move.y-(session.sentY||0))>.18;
     const urgent=session.forceInput||changed||session.splitQueued>0||session.ejectQueued||ejectHeld!==session.sentEject;
     if(!urgent&&now-session.lastSend<1000/30)return;
