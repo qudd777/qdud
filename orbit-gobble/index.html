@@ -2137,7 +2137,7 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
   let joyId = null, joyX = 0, joyY = 0;
   const joyVector = {x:0,y:0};
   let muted = false;
-  let online = null; // {base,room,clientId,es,splitQueued,lastSend,humans}
+  let online = null; // {base,room,clientId,ws,splitQueued,lastSend,humans}
   const ONLINE_BASE = 'https://8788-agrfthx3lm54hhscdw6pobxu5q.instabox.tech';
   let ejectStreak = 0;
   let audioContext = null;
@@ -2731,9 +2731,355 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
   function connectionStatus(message,state='idle') {
     $('onlineStatus').textContent=message;$('onlineStatus').dataset.state=state;
   }
+  // 房主模拟与单机状态完全隔离；物理、AI、视野裁剪沿用服务器。
+  function createHostSim(seed,hostId,selfEntry,hostAppearance,broadcast) {
+    const SIZE=4800, FOOD_TARGET=1800, SPIKE_TARGET=40, MAX_CELLS=16, BOT_COUNT=12;
+    const PALETTE=['#63efc4','#a6a0ff','#ffbc72','#ff89ba','#7ed8ff','#f5df79'];
+    const BOT_NAMES=['布丁队长','泡泡糖','宇宙饭团','慢吞吞','芋泥波波','小橘子','星际咸鱼','奶盖','月亮不睡','啵啵','糯米团','蓝莓汽水'];
+    const SPIKE_TIERS=[{sr:32,need:180,gain:40,loss:.10,cap:4},{sr:44,need:360,gain:90,loss:.15,cap:6},{sr:60,need:720,gain:180,loss:.22,cap:8}];
+    const PATTERNS=['solid','stripe','dots','stars','hearts','camo','rainbow'];
+    const smooth=t=>t*t*(3-2*t);
+    const roundMass=m=>+m.toFixed(1);
+    const rand=(a,b)=>a+Math.random()*(b-a);
+    const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+    const radius=m=>Math.sqrt(Math.max(1,m))*3.5;
+    const moveSpeed=mass=>clamp(210/Math.pow(Math.max(20,mass)/100,.32),65,310)*.92;
+    const distance=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
+    const totalMass=a=>a.cells.reduce((n,c)=>n+c.mass,0);
+    const canEat=(a,b)=>a.mass>b.mass*1.28&&distance(a,b)<radius(a.mass)-radius(b.mass)*.38;
+    const center=a=>{const m=totalMass(a)||1;return{x:a.cells.reduce((n,c)=>n+c.x*c.mass,0)/m,y:a.cells.reduce((n,c)=>n+c.y*c.mass,0)/m};};
+    const cell=(x,y,mass)=>({x,y,mass,vx:0,vy:0});
+    const food=(x=rand(30,SIZE-30),y=rand(30,SIZE-30))=>({x:Math.round(x),y:Math.round(y),mass:rand(2,5),color:PALETTE[Math.floor(rand(0,6))]});
+    
+    const cleanName=v=>String(v??'大肥鱼').replace(/[<>&"'\x00-\x1f\x7f-\x9f]/g,'').slice(0,16)||'大肥鱼';
+    const cleanColor=v=>typeof v==='string'&&/^#[a-f0-9]{6}$/i.test(v)?v:PALETTE[0];
+    const cleanToken=(v,fallback)=>typeof v==='string'&&/^[A-Za-z0-9_-]{1,24}$/.test(v)?v:fallback;
+    const cleanRank=v=>(typeof v==='string'||typeof v==='number')?String(v).replace(/[^\p{Script=Han}A-Za-z0-9 _-]/gu,'').slice(0,24):'';
+    function appearance(a,d){
+      if(Object.hasOwn(d,'name'))a.name=cleanName(d.name);
+      if(Object.hasOwn(d,'color'))a.color=cleanColor(d.color);
+      if(Object.hasOwn(d,'pattern'))a.pattern=PATTERNS.includes(d.pattern)?d.pattern:'solid';
+      if(Object.hasOwn(d,'theme'))a.theme=cleanToken(d.theme,'space');
+      if(Object.hasOwn(d,'rank'))a.rank=cleanRank(d.rank);
+    }
+    // Pick the safest of several candidates, scoring clearance from large cells.
+    function spawnPoint(room){
+      let best=null,score=-Infinity;
+      for(let i=0;i<24;i++){
+        const p={x:rand(400,SIZE-400),y:rand(400,SIZE-400)};
+        let clearance=SIZE;
+        for(const a of room.actors)for(const c of a.cells)if(c.mass>=100)
+          clearance=Math.min(clearance,distance(p,c)-radius(c.mass));
+        if(clearance>score){best=p;score=clearance;}
+      }
+      return best;
+    }
+    let nextId=1;
+    function makeActor(room,name,color,isBot,index=0){
+      const p=spawnPoint(room),mass=isBot?rand(45,340):100;
+      return {id:nextId++,name,color,isBot,pattern:PATTERNS[index%PATTERNS.length],theme:'space',rank:'',
+        personality:['timid','aggressive','greedy'][index%3],dx:0,dy:0,lastDir:{x:1,y:0},thinkAt:0,
+        shield:room.time+(isBot?3:5),deadUntil:0,cells:[cell(p.x,p.y,mass)],
+        eaten:0,kills:0,peak:mass,splitReady:0,aiSplitReady:0,mergeUntil:0,
+        sporeReady:0,sporeHeld:false,streak:0,message:'',messageUntil:0};
+    }
+    function makeRoom(code){
+      const spikes=[];
+      for(let i=0;i<SPIKE_TARGET;i++){
+        const n=Math.floor(i/2),tier=n<10?0:n<17?1:2;
+        spikes.push({x:300+(i%8)*600+rand(-70,70),y:380+Math.floor(i/8)*1010+rand(-70,70),
+          kind:i%2?'red':'green',tier,readyAt:0});
+      }
+      const room={code,time:0,tick:0,actors:[],foods:Array.from({length:FOOD_TARGET},()=>food()),spikes,
+        spores:[],clients:new Map(),lastActive:Date.now(),avgBytes:0,byteSamples:[]};
+      for(let i=0;i<BOT_COUNT;i++)room.actors.push(makeActor(room,BOT_NAMES[i],PALETTE[(i+1)%6],true,i));
+      return room;
+    }
+    
+    function announce(a,text,room){a.message=text;a.messageUntil=room.time+2.4;}
+    
+    function splitActor(room,a){
+      if(room.time<a.splitReady)return;
+      const original=[...a.cells];let changed=false;
+      for(const c of original){
+        if(a.cells.length>=MAX_CELLS||c.mass<120)continue;
+        const old=c.mass,dir=a.lastDir;c.mass=old/2;
+        const n=cell(c.x+dir.x*radius(old)*.3,c.y+dir.y*radius(old)*.3,c.mass);
+        const launch=clamp(radius(old)*2.2,140,430)*5;
+        n.vx=c.vx+dir.x*launch;n.vy=c.vy+dir.y*launch;c.vx-=dir.x*25;c.vy-=dir.y*25;
+        a.cells.push(n);changed=true;
+      }
+      if(changed)a.splitReady=room.time+.22;
+    }
+    function ejectActor(room,a){
+      if(room.time<a.sporeReady||room.spores.length>=320)return;
+      const len=Math.hypot(a.dx,a.dy),u=clamp(len,0,1),t=smooth(u),blend=smooth(clamp(u/.18,0,1));
+      const middle=len<=.06&&a.cells.length>1,group=center(a);
+      const speed=middle?300:(360+(220+300*t-360)*blend);
+      const boost=Math.min(1+.05*a.streak,1.30);
+      let changed=false;
+      for(const c of a.cells){
+        if(c.mass<32||room.spores.length>=320)continue;
+        const mass=17.28;
+        let dir=len>.06?{x:a.dx/len,y:a.dy/len}:a.lastDir;
+        if(middle){const dx=group.x-c.x,dy=group.y-c.y,d=Math.hypot(dx,dy);dir=d?{x:dx/d,y:dy/d}:a.lastDir;}
+        const offset=radius(c.mass)+Math.sqrt(mass)*2*1.2+14;
+        c.mass-=mass;
+        room.spores.push({x:clamp(c.x+dir.x*offset,10,SIZE-10),y:clamp(c.y+dir.y*offset,10,SIZE-10),
+          mass,color:a.color,vx:dir.x*speed*boost,vy:dir.y*speed*boost,owner:a.id});
+        changed=true;
+      }
+      if(changed){
+        a.sporeReady=room.time+(.16+(.24-.115*t-.16)*blend)/Math.min(1+.075*a.streak,1.60);
+        a.streak++;
+      }
+    }
+    function coalesce(actor,dt,moving=0){
+      const strength=1-smooth(clamp((moving-.06)/.39,0,1));
+      const group=center(actor);
+      // Launch velocity and outward momentum must decay before attraction starts.
+      for(const c of actor.cells){
+        const dx=group.x-c.x,dy=group.y-c.y,d=Math.hypot(dx,dy),speed=Math.hypot(c.vx,c.vy);
+        const outward=d?-(c.vx*dx+c.vy*dy)/d:0;
+        if(!d||speed>=90||outward>=18)continue;
+        const momentum=(1-smooth(clamp((speed-35)/55,0,1)))*(1-smooth(clamp(outward/18,0,1)));
+        const close=Math.min(d,23*(1-Math.exp(-d/110))*strength*momentum*dt);
+        c.x+=dx/d*close;c.y+=dy/d*close;
+      }
+      const rate=(.12*strength+.19*smooth(clamp((moving-.45)/.3,0,1)))*.66;
+      for(let i=0;i<actor.cells.length;i++)for(let j=actor.cells.length-1;j>i;j--){
+        const a=actor.cells[i],b=actor.cells[j],dx=b.x-a.x,dy=b.y-a.y,d=Math.hypot(dx,dy);
+        const ra=radius(a.mass),rb=radius(b.mass),nx=d?dx/d:1,ny=d?dy/d:0;
+        const separating=(b.vx-a.vx)*nx+(b.vy-a.vy)*ny;
+        if(separating>=18||Math.max(Math.hypot(a.vx,a.vy),Math.hypot(b.vx,b.vy))>=90)continue;
+        const threshold=Math.max(ra,rb)-Math.min(ra,rb)*.38;
+        if(d<=threshold){
+          const large=a.mass>=b.mass?a:b,small=large===a?b:a,total=large.mass+small.mass;
+          large.vx=(large.vx*large.mass+small.vx*small.mass)/total;
+          large.vy=(large.vy*large.mass+small.vy*small.mass)/total;
+          large.mass=total;actor.cells.splice(actor.cells.indexOf(small),1);
+          if(small===a){i--;break;}continue;
+        }
+        if(d<=ra+rb+(moving>.06?120:40)){
+          const close=Math.min(Math.max(0,d-threshold*.82),Math.min(moveSpeed(a.mass),moveSpeed(b.mass))*rate*dt);
+          const wa=b.mass/(a.mass+b.mass),wb=1-wa;
+          a.x+=nx*close*wa;a.y+=ny*close*wa;b.x-=nx*close*wb;b.y-=ny*close*wb;
+        }
+      }
+    }
+    function respawnSpike(room,v){
+      for(let k=0;k<24;k++){
+        v.x=rand(100,SIZE-100);v.y=rand(100,SIZE-100);
+        if(room.actors.every(a=>a.cells.every(c=>distance(c,v)>radius(c.mass)+140))&&room.spikes.every(o=>o===v||o.readyAt>0||distance(o,v)>170))break;
+      }
+    }
+    function ai(room,a){
+      if(!a.cells.length)return;
+      const pos=center(a),largest=a.cells.reduce((b,c)=>c.mass>b.mass?c:b),smallest=Math.min(...a.cells.map(c=>c.mass));
+      let threat=null,prey=null,td=Infinity,pd=Infinity;
+      const enemies=room.actors.filter(b=>a!==b&&b.cells.length&&room.time>=b.shield);
+      for(const b of enemies)for(const q of b.cells){
+        const d=Math.min(...a.cells.map(c=>distance(c,q))),danger=radius(q.mass)+radius(smallest)+
+          (a.personality==='timid'?350:240);
+        if(q.mass>smallest*1.28&&d<danger&&d<td){td=d;threat={q,b};}
+        if(room.time>=a.shield&&largest.mass>q.mass*1.28&&distance(largest,q)<650&&d<pd){pd=d;prey={q,b};}
+      }
+      let dx=0,dy=0,scale=1;
+      if(threat){
+        const {q,b}=threat,predict=.6,velocity=moveSpeed(q.mass);
+        dx=pos.x-(q.x+(b.dx*velocity+q.vx)*predict);
+        dy=pos.y-(q.y+(b.dy*velocity+q.vy)*predict);a.mergeUntil=0;
+      }else if(prey){
+        dx=prey.q.x-largest.x;dy=prey.q.y-largest.y;a.mergeUntil=0;
+        if(a.personality==='aggressive'&&room.time>=a.aiSplitReady&&a.cells.length<MAX_CELLS&&
+          largest.mass>=120&&largest.mass/2>prey.q.mass*1.35&&pd>radius(largest.mass)+35&&pd<450){
+          const d=Math.hypot(dx,dy)||1,landing={x:largest.x+dx/d*Math.min(d,430),y:largest.y+dy/d*Math.min(d,430)},half=largest.mass/2;
+          const safe=enemies.every(b=>b.cells.every(q=>q.mass<=half*1.28||distance(landing,q)>radius(q.mass)+radius(half)+220))&&
+            room.spikes.every(v=>v.kind!=='red'||v.readyAt>0||half<SPIKE_TIERS[v.tier].need||
+              distance(landing,v)>radius(half)+SPIKE_TIERS[v.tier].sr+100);
+          // Check the entire launch segment, not just its endpoint, for red spikes.
+          const safePath=room.spikes.every(v=>{
+            if(v.kind!=='red'||v.readyAt>0||half<SPIKE_TIERS[v.tier].need)return true;
+            const vx=landing.x-largest.x,vy=landing.y-largest.y;
+            const t=clamp(((v.x-largest.x)*vx+(v.y-largest.y)*vy)/(vx*vx+vy*vy||1),0,1);
+            return distance(v,{x:largest.x+vx*t,y:largest.y+vy*t})>radius(half)+SPIKE_TIERS[v.tier].sr;
+          });
+          if(safe&&safePath){a.lastDir={x:dx/d,y:dy/d};splitActor(room,a);a.aiSplitReady=room.time+rand(3,8);}
+        }
+      }else if(a.cells.length>=4||room.time<a.mergeUntil){
+        if(room.time>=a.mergeUntil)a.mergeUntil=room.time+rand(3,6);
+        const spread=Math.max(...a.cells.map(c=>distance(c,pos)));
+        if(spread<260){dx=dy=0;}
+        else{dx=largest.x-pos.x;dy=largest.y-pos.y;scale=.3;}
+      }else{
+        let nearest=null,best=-Infinity;
+        const consider=(f,value)=>{const d=distance(pos,f);const score=value/(d+70);if(score>best){best=score;nearest=f;}};
+        for(const f of room.spores)if(distance(pos,f)<700)consider(f,f.mass);
+        for(const v of room.spikes)if(v.kind==='green'&&v.readyAt===0&&largest.mass>=SPIKE_TIERS[v.tier].need&&distance(largest,v)<800)
+          consider(v,SPIKE_TIERS[v.tier].gain*(a.personality==='greedy'?1.5:.85));
+        for(let k=0;k<65;k++){const f=room.foods[Math.floor(Math.random()*room.foods.length)];if(f)consider(f,f.mass);}
+        if(nearest){dx=nearest.x-pos.x;dy=nearest.y-pos.y;}
+      }
+      // Only cells heavy enough to trigger a red spike need to steer away.
+      for(const v of room.spikes){
+        if(v.kind!=='red'||v.readyAt>0)continue;
+        for(const c of a.cells){
+          if(c.mass<SPIKE_TIERS[v.tier].need)continue;
+          const d=distance(c,v),safe=radius(c.mass)+SPIKE_TIERS[v.tier].sr+120;
+          if(d<safe){const weight=(safe-d+40)*8/(d||1);dx+=(c.x-v.x)*weight;dy+=(c.y-v.y)*weight;}
+        }
+      }
+      const len=Math.hypot(dx,dy);a.dx=len?dx/len*scale:0;a.dy=len?dy/len*scale:0;a.thinkAt=room.time+rand(.16,.35);
+    }
+    function burstPieces(a,c,cap){
+      const pieces=Math.min(MAX_CELLS-a.cells.length,Math.floor(c.mass/70),cap-1);
+      if(pieces<2)return;
+      const per=c.mass/(pieces+1);c.mass=per;
+      for(let k=0;k<pieces;k++){
+        const angle=k/pieces*Math.PI*2+rand(-.35,.35);
+        const n=cell(c.x+Math.cos(angle)*radius(per)*.22,c.y+Math.sin(angle)*radius(per)*.22,per);
+        const speed=rand(330,480);n.vx=Math.cos(angle)*speed;n.vy=Math.sin(angle)*speed;a.cells.push(n);
+      }
+    }
+    function simulate(room,dt){
+      room.time+=dt;room.tick++;
+      for(const a of room.actors)if(a.sporeHeld)ejectActor(room,a);
+      for(const p of room.spores){p.x+=p.vx*dt;p.y+=p.vy*dt;p.vx*=Math.exp(-3.5*dt);p.vy*=Math.exp(-3.5*dt);
+        if(p.x<9||p.x>SIZE-9){p.x=clamp(p.x,9,SIZE-9);p.vx=0;} if(p.y<9||p.y>SIZE-9){p.y=clamp(p.y,9,SIZE-9);p.vy=0;}}
+      for(const v of room.spikes)if(v.readyAt>0&&room.time>=v.readyAt){respawnSpike(room,v);v.readyAt=0;}
+      for(const a of room.actors){
+        if(!a.cells.length){
+          if(room.time>a.deadUntil){const p=spawnPoint(room);a.cells=[cell(p.x,p.y,100)];a.dx=a.dy=0;a.sporeHeld=false;a.streak=0;a.shield=room.time+5;a.peak=Math.max(a.peak,100);
+            if(!a.isBot)announce(a,'复活啦，继续长大！',room);}
+          continue;
+        }
+        if(a.isBot&&room.time>a.thinkAt)ai(room,a);
+        let ix=a.dx,iy=a.dy;const il=Math.hypot(ix,iy);if(il>1){ix/=il;iy/=il;}
+        if(il>.06)a.lastDir={x:ix/(Math.hypot(ix,iy)||1),y:iy/(Math.hypot(ix,iy)||1)};
+        const strength=Math.min(1,Math.hypot(ix,iy));
+        const group=center(a),reach=Math.max(...a.cells.map(c=>radius(c.mass)))*2+100;
+        const target={x:group.x+ix*reach,y:group.y+iy*reach};
+        for(const c of a.cells){
+          let dx=ix,dy=iy;
+          if(a.cells.length>1&&strength>.04){
+            const tx=target.x-c.x,ty=target.y-c.y,len=Math.hypot(tx,ty)||1;
+            const throttle=strength*Math.min(1,len/65);dx=tx/len*throttle;dy=ty/len*throttle;
+          }
+          const speed=moveSpeed(c.mass),damping=Math.exp(-5*dt),travel=(1-damping)/5;
+          c.x+=dx*speed*dt+c.vx*travel;c.y+=dy*speed*dt+c.vy*travel;
+          c.vx*=damping;c.vy*=damping;
+          const r=radius(c.mass);c.x=clamp(c.x,r,SIZE-r);c.y=clamp(c.y,r,SIZE-r);
+          if(c.mass>300)c.mass=Math.max(300,c.mass-c.mass*.0015*dt);
+        }
+        coalesce(a,dt,Math.min(1,Math.hypot(ix,iy)));
+        for(const c of a.cells){const r=radius(c.mass);c.x=clamp(c.x,r,SIZE-r);c.y=clamp(c.y,r,SIZE-r);}
+        a.peak=Math.max(a.peak,totalMass(a));
+      }
+      for(const a of room.actors)for(const c of [...a.cells]){
+        const r=radius(c.mass);
+        for(let i=room.foods.length-1;i>=0;i--){const f=room.foods[i];if(Math.abs(c.x-f.x)>r||Math.abs(c.y-f.y)>r)continue;
+          if(distance(c,f)<r){c.mass+=f.mass;room.foods.splice(i,1);if(!a.isBot)a.eaten++;}}
+        for(let i=room.spores.length-1;i>=0;i--){const p=room.spores[i];
+          if(p.owner===a.id&&Math.hypot(p.vx,p.vy)>25)continue;
+          if(distance(c,p)<radius(c.mass)-2){c.mass+=p.mass;room.spores.splice(i,1);}}
+        for(const v of room.spikes){
+          const tier=SPIKE_TIERS[v.tier];
+          if(v.readyAt>0||c.mass<tier.need||distance(c,v)>=radius(c.mass)+tier.sr*.66)continue;
+          if(v.kind==='green'){
+            c.mass+=tier.gain;v.readyAt=room.time+rand(8,12);
+            announce(a,`绿刺！体重 +${tier.gain}`,room);
+          }else{
+            const loss=Math.min(c.mass-1,Math.max(8,c.mass*tier.loss));
+            c.mass-=loss;v.readyAt=room.time+rand(11,16);
+            announce(a,`红刺！体重 -${roundMass(loss)}`,room);
+          }
+          burstPieces(a,c,tier.cap);
+        }
+      }
+    
+      for(let i=0;i<room.actors.length;i++)for(let j=i+1;j<room.actors.length;j++){
+        const a=room.actors[i],b=room.actors[j];
+        if(room.time<a.shield||room.time<b.shield)continue;
+        for(const u of [...a.cells])for(const v of [...b.cells]){
+          if(!a.cells.includes(u)||!b.cells.includes(v))continue;
+          if(canEat(u,v)){u.mass+=v.mass;b.cells.splice(b.cells.indexOf(v),1);
+            if(!b.cells.length){b.deadUntil=room.time+3;if(!a.isBot){a.kills++;announce(a,`吞掉了 ${b.name}！`,room);}
+              if(!b.isBot)announce(b,'被吞掉了，3 秒后复活',room);}}
+          else if(canEat(v,u)){v.mass+=u.mass;a.cells.splice(a.cells.indexOf(u),1);
+            if(!a.cells.length){a.deadUntil=room.time+3;if(!b.isBot){b.kills++;announce(b,`吞掉了 ${a.name}！`,room);}
+              if(!a.isBot)announce(a,'被吞掉了，3 秒后复活',room);}}
+        }
+      }
+      while(room.foods.length<FOOD_TARGET)room.foods.push(food());
+    }
+    function snapshot(room,client){
+      const self=client.actor,pos=self.cells.length?center(self):{x:SIZE/2,y:SIZE/2};
+      const view=Math.min(1400,1150+radius(totalMass(self))*.5);
+      const near=p=>Math.abs(p.x-pos.x)<=view&&Math.abs(p.y-pos.y)<=view;
+      const players=room.actors.map(a=>{
+        const mass=totalMass(a),p=mass?center(a):{x:SIZE/2,y:SIZE/2};
+        return {id:a.id,name:a.name,x:Math.round(p.x),y:Math.round(p.y),r:Math.round(radius(mass)),mass:roundMass(mass),
+          color:a.color,pattern:a.pattern,theme:a.theme,rank:a.rank,bot:a.isBot,shield:roundMass(Math.max(0,a.shield-room.time)),
+          cells:a.cells.map(c=>({x:Math.round(c.x),y:Math.round(c.y),r:Math.round(radius(c.mass)),mass:roundMass(c.mass)}))};
+      });
+      const timestamp=Date.now();
+      return {t:'state',timestamp,ts:timestamp,time:+room.time.toFixed(2),tick:room.tick,seq:room.tick,ack:client.seq,selfId:self.id,clientId:client.id,
+        players,actors:players,
+        foods:room.foods.filter(near).map(f=>({x:Math.round(f.x),y:Math.round(f.y),mass:roundMass(f.mass),color:f.color})),
+        spikes:room.spikes.map(v=>{const {sr,need}=SPIKE_TIERS[v.tier];return {x:Math.round(v.x),y:Math.round(v.y),r:sr,
+          color:v.kind==='green'?'#2fe07c':'#ff4d4d',tier:v.tier,kind:v.kind,ready:v.readyAt===0,sr,need};}),
+        spores:room.spores.filter(near).map(p=>({x:Math.round(p.x),y:Math.round(p.y),r:Math.round(Math.sqrt(p.mass)*2*1.2),
+          mass:roundMass(p.mass),color:p.color,owner:p.owner})),
+        me:{eaten:self.eaten,kills:self.kills,peak:Math.floor(self.peak),message:room.time<self.messageUntil?self.message:''},
+        humans:room.clients.size};
+    }
+
+    const room=makeRoom(''),owners=new Map();
+    room.time=Number.isFinite(seed?.time)?seed.time:0;room.tick=Number.isFinite(seed?.tick)?seed.tick:0;
+    const valid=p=>p&&Number.isFinite(p.x)&&Number.isFinite(p.y);
+    const restore=(a,p)=>{
+      if(!p)return a;
+      appearance(a,p);
+      if(Array.isArray(p.cells))a.cells=p.cells.filter(valid).slice(0,MAX_CELLS).map(c=>cell(clamp(c.x,0,SIZE),clamp(c.y,0,SIZE),Math.max(1,Number.isFinite(c.mass)?c.mass:100)));
+      a.shield=room.time+Math.max(0,Number.isFinite(p.shield)?p.shield:0);a.deadUntil=room.time+3;
+      a.peak=Math.max(100,totalMass(a));if(p.id!==undefined)owners.set(String(p.id),a.id);return a;
+    };
+    const bots=(seed?.players||[]).filter(a=>a.bot);
+    room.actors.forEach((a,i)=>restore(a,bots[i]));
+    if(Array.isArray(seed?.spikes)&&seed.spikes.length)room.spikes=seed.spikes.filter(valid).map(v=>({x:v.x,y:v.y,kind:v.kind==='red'?'red':'green',tier:Number.isInteger(v.tier)&&SPIKE_TIERS[v.tier]?v.tier:1,readyAt:v.ready===false?room.time+10:0}));
+    if(Array.isArray(seed?.foods))room.foods=seed.foods.filter(valid).map(f=>({...f,mass:Number.isFinite(f.mass)?Math.max(1,f.mass):3,color:cleanColor(f.color)}));
+    while(room.foods.length<FOOD_TARGET)room.foods.push(food());
+    function addPeer(id,data){
+      if(room.clients.has(id))return;
+      const a=restore(makeActor(room,'大肥鱼',PALETTE[0],false),data?.self);
+      appearance(a,data?.appearance||{});room.actors.push(a);room.clients.set(id,{id,actor:a,seq:0});
+    }
+    addPeer(hostId,{self:selfEntry,appearance:hostAppearance});
+    if(seed?.me){const a=room.clients.get(hostId).actor;for(const k of ['eaten','kills','peak'])if(Number.isFinite(seed.me[k]))a[k]=seed.me[k];}
+    room.spores=(seed?.spores||[]).filter(valid).map(p=>({...p,mass:Number.isFinite(p.mass)?Math.max(1,p.mass):8,vx:0,vy:0,owner:owners.get(String(p.owner))??-1}));
+    function inputFrom(id,d){
+      const client=room.clients.get(id);if(!client||!d)return false;
+      const a=client.actor,x=d.dirX??d.x,y=d.dirY??d.y;
+      a.dx=Number.isFinite(x)?clamp(x,-1,1):0;a.dy=Number.isFinite(y)?clamp(y,-1,1):0;
+      const len=Math.hypot(a.dx,a.dy);if(len>1){a.dx/=len;a.dy/=len;}
+      if(len>.06){const n=Math.hypot(a.dx,a.dy);a.lastDir={x:a.dx/n,y:a.dy/n};}
+      a.sporeHeld=d.eject===true;if(!a.sporeHeld)a.streak=0;
+      appearance(a,d);if(Number.isFinite(d.seq))client.seq=d.seq;if(d.split===true)splitActor(room,a);return true;
+    }
+    let logicTimer=null,stateTimer=null,last=0,elapsed=0;
+    return {addPeer,inputFrom,
+      removePeer(id){const c=room.clients.get(id);if(c){room.actors=room.actors.filter(a=>a!==c.actor);room.clients.delete(id);}},
+      snapshotFor(id){const c=room.clients.get(id);return c?snapshot(room,c):null;},
+      start(){if(logicTimer!==null)return;last=performance.now();elapsed=0;
+        logicTimer=setInterval(()=>{try{const now=performance.now();elapsed=Math.min(.1,elapsed+Math.max(0,(now-last)/1000));last=now;let steps=0;while(elapsed>=1/30&&steps++<3){simulate(room,1/30);elapsed-=1/30;}}catch(_){}},1000/30);
+        stateTimer=setInterval(()=>{try{broadcast();}catch(_){}},1000/20);
+      },
+      stop(){clearInterval(logicTimer);clearInterval(stateTimer);logicTimer=stateTimer=null;}
+    };
+  }
   function disconnectOnline() {
-    if(online){clearTimeout(online.failTimer);clearTimeout(online.retryTimer);document.removeEventListener('visibilitychange',online.onVisible);online.es?.close();clearInterval(online.heartbeatTimer);for(const controller of online.inputAborts||[])controller.abort();}
-    online = null;
+    const session=online;online=null;
+    if(session){clearTimeout(session.failTimer);clearTimeout(session.retryTimer);clearInterval(session.heartbeatTimer);document.removeEventListener('visibilitychange',session.onVisible);session.sim?.stop();for(const id of [...session.links.keys()])closeOnlinePeer(session,id);try{session.ws?.close();}catch(_){}}
     $('onlineButton').disabled=false;$('onlineButton').textContent='加入联机';
     $('cancelOnline').hidden=true;$('roomBadge').hidden = true;$('connectionExit').hidden=true;
     $('timerLabel').textContent = '剩余时间';
@@ -2783,11 +3129,13 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
     }
     return foods;
   }
-  function applySnapshot(snap) {
+  function applySnapshot(snap,transport='ws') {
     if(!online||!snap||snap.type==='ping')return false;
     const source=Array.isArray(snap.players)?snap.players:snap.actors;
     if(!Array.isArray(source))return false;
-    const now=performance.now(),rawTime=Number.isFinite(snap.t)?snap.t:null;
+    const now=performance.now(),rawTime=Number.isFinite(snap.timestamp)?snap.timestamp:Number.isFinite(snap.ts)?snap.ts:snap.t==='state'?null:Number.isFinite(snap.t)?snap.t:null;
+    if(online.snapshotSource!==transport||online.resetSnapshotBaseline){online.snapshotSeq=undefined;online.rawTime=undefined;online.frames=[];online.snapshotTime=-Infinity;online.resetSnapshotBaseline=false;}
+
     // 相对毫秒时钟也按相邻时间差识别，异常跨度由到达时间兜底。
     let time=rawTime===null?now/1000:onlineSeconds(rawTime);
     if(rawTime!==null&&online.rawTime!==undefined){
@@ -2818,6 +3166,7 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
     }
     const player=actors.find(a=>a.id===0);if(!player)return false;
     const resuming=online.hasSnapshot&&online.state!=='connected';
+    online.snapshotSource=transport;online.lastRawSnapshot={...snap,players:source,foods:onlineFoods(snap.foods,online.lastRawSnapshot?.foods||[])};online.lastSelfEntry=source.find(a=>a&&String(a.id)===selfKey);
     online.selfId=selfId;if(rawTime!==null)online.rawTime=rawTime;online.snapshotTime=time;if(sequence!==null)online.snapshotSeq=sequence;
     // 缓冲只存玩家位置，食物和尖刺不参与逐帧复制。
     const positions=new Map();
@@ -2851,7 +3200,7 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
     game=previous||{duration:1800,particles:[],effects:[],events:[],ended:false,result:null,camera:{x:player.cells[0]?.x??SIZE/2,y:player.cells[0]?.y??SIZE/2,zoom:.78},input:{x:0,y:0},lastDir:{x:1,y:0},sporeReady:0,sporeHeld:false,kills:0,eaten:0,peak:0};
     game.time=time;game.player=player;game.actors=actors;game.foods=onlineFoods(snap.foods,previous?.foods||[]);game.spikes=spikes;game.spores=spores;
     game.kills=onlineNumber(snap.me?.kills,game.kills);game.eaten=onlineNumber(snap.me?.eaten,game.eaten);game.peak=onlineNumber(snap.me?.peak,Math.max(game.peak,totalMass(player)));
-    online.humans=snap.humans??online.humans;online.lastSnapshot=now;online.lastHeartbeat=now;online.state='connected';online.retryCount=0;
+    online.humans=snap.humans??(online.peers.size+1);online.lastSnapshot=now;online.state='connected';if(transport==='ws')online.retryCount=0;
     if(!online.hasSnapshot)settings.set('room',online.room);
     if(!online.hasSnapshot){
       cancelAnimationFrame(resultAnimation);
@@ -2903,89 +3252,246 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
       }
     }
   }
+  const onlineCurrent=session=>online===session;
+  function onlineSend(channel,data){try{if(channel?.readyState!==1&&channel?.readyState!=='open')return false;channel.send(JSON.stringify(data));return true;}catch(_){return false;}}
+  function onlineSignal(session,to,data){return onlineCurrent(session)&&onlineSend(session.ws,{t:'signal',to,data});}
+  function onlineSignature(session){return JSON.stringify([session.hostId,[...session.peers].sort()]);}
+  function closeOnlinePeer(session,id){
+    const link=session.links.get(id);if(!link)return;
+    session.links.delete(id);clearTimeout(link.timer);
+    try{link.dc?.close();}catch(_){}try{link.pc.close();}catch(_){}
+  }
+  function onlineDCHealthy(session){const link=session.links.get(session.hostId);return link?.dc?.readyState==='open'&&performance.now()-(link.lastState||0)<2500;}
+  function onlineServerMode(session){session.mode='ws';session.resetSnapshotBaseline=true;session.forceInput=true;session.lastSend=-Infinity;}
+  function onlineP2PFail(session,peerId){
+    if(!onlineCurrent(session))return;
+    session.failedSignature=onlineSignature(session);
+    if(session.isHost){
+      if(session.mode==='host'){
+        for(const id of session.peers)onlineSignal(session,id,{kind:'p2p-off'});
+        session.p2pOffPending=!onlineSend(session.ws,{t:'p2p',on:false});
+      }
+      session.sim?.stop();session.sim=null;
+      for(const id of [...session.links.keys()])closeOnlinePeer(session,id);
+      onlineServerMode(session);
+    }else{
+      closeOnlinePeer(session,session.hostId);onlineServerMode(session);
+      const host=peerId||session.hostId;session.failHostPending=onlineSignal(session,host,{kind:'p2p-fail'})?null:host;
+    }
+    sendOnlineInput(performance.now());
+  }
+  function onlineHostChanged(session,hostId,isHost){
+    if(session.hostId===hostId){if(typeof isHost==='boolean')session.isHost=isHost;return false;}
+    session.sim?.stop();session.sim=null;
+    for(const id of [...session.links.keys()])closeOnlinePeer(session,id);
+    session.pendingICE.clear();session.p2pOffPending=false;session.failHostPending=null;session.hostId=hostId;session.isHost=typeof isHost==='boolean'?isHost:hostId===session.clientId;session.failedSignature=null;
+    onlineServerMode(session);sendOnlineInput(performance.now());return true;
+  }
+  function onlineBroadcast(session){
+    if(!onlineCurrent(session)||session.mode!=='host'||!session.sim)return;
+    try{
+      applySnapshot(session.sim.snapshotFor(session.clientId),'host');
+      for(const [id,link] of session.links){if(link.dc?.readyState==='open'&&link.dc.bufferedAmount<=256*1024)onlineSend(link.dc,session.sim.snapshotFor(id));}
+    }catch(_){}
+  }
+  function onlineEnsureSim(session){
+    if(!session.sim)session.sim=createHostSim(session.lastRawSnapshot,session.clientId,session.lastSelfEntry,onlineAppearance(),()=>onlineBroadcast(session));
+  }
+  function onlineAttachDC(session,id,link,dc){
+    if(!onlineCurrent(session)||session.links.get(id)!==link){try{dc.close();}catch(_){}return;}
+    link.dc=dc;
+    const current=()=>onlineCurrent(session)&&session.links.get(id)===link&&link.dc===dc;
+    dc.onopen=()=>{if(!current())return;try{
+      if(session.isHost){
+        clearTimeout(link.timer);onlineEnsureSim(session);
+        if(session.mode!=='host'){
+          // 信令重连中暂不接管，等 welcome 后重放 open。
+          if(!onlineSend(session.ws,{t:'p2p',on:true}))return;
+          session.mode='host';session.resetSnapshotBaseline=true;session.sim.start();session.forceInput=true;sendOnlineInput(performance.now());
+        }
+        onlineBroadcast(session);
+      }
+    }catch(_){onlineP2PFail(session,id);}};
+    dc.onmessage=event=>{if(!current())return;try{
+      const data=JSON.parse(event.data);if(!data||typeof data!=='object')return;
+      if(session.isHost){if(data.t==='input')session.sim?.inputFrom(id,data);}
+      else if(id===session.hostId&&data.t==='state'){
+        const oldMode=session.mode;if(oldMode!=='dc')session.resetSnapshotBaseline=true;
+        if(applySnapshot(data,'dc')){link.lastState=performance.now();clearTimeout(link.timer);session.mode='dc';session.forceInput=true;if(oldMode!=='dc')sendOnlineInput(performance.now());}
+      }
+    }catch(_){}};
+    dc.onclose=dc.onerror=()=>{if(!current())return;onlineP2PFail(session,id);};
+    if(dc.readyState==='open')dc.onopen();
+  }
+  function onlineMakePeer(session,id,key){
+    closeOnlinePeer(session,id);
+    const pc=new RTCPeerConnection({iceServers:[{urls:'stun:stun.l.google.com:19302'},{urls:'stun:stun1.l.google.com:19302'}]});
+    const link={pc,key:key||session.clientId+':'+(++session.offerSeq),dc:null,ice:[],lastState:0,timer:null};session.links.set(id,link);
+    const pending=session.pendingICE.get(id);session.pendingICE.delete(id);if(pending)link.ice=pending.filter(v=>!v.key||v.key===link.key).map(v=>v.candidate);
+    const current=()=>onlineCurrent(session)&&session.links.get(id)===link;
+    pc.onicecandidate=event=>{if(!current()||!event.candidate)return;try{onlineSignal(session,id,{kind:'ice',key:link.key,candidate:event.candidate.toJSON()});}catch(_){}};
+    pc.ondatachannel=event=>{if(current())onlineAttachDC(session,id,link,event.channel);};
+    pc.onconnectionstatechange=()=>{if(current()&&['failed','closed'].includes(pc.connectionState))onlineP2PFail(session,id);};
+    // 房主建链超时与收到 p2p-fail 同样处理，全房回退。
+    link.timer=setTimeout(()=>{if(current())onlineP2PFail(session,id);},5000);
+    return link;
+  }
+  async function onlineFlushICE(session,id,link){
+    while(onlineCurrent(session)&&session.links.get(id)===link&&link.pc.remoteDescription&&link.ice.length){try{await link.pc.addIceCandidate(new RTCIceCandidate(link.ice.shift()));}catch(_){}}
+  }
+  async function onlineOffer(session){
+    const id=session.hostId;
+    if(!onlineCurrent(session)||session.isHost||!id||id===session.clientId||session.failedSignature===onlineSignature(session)||onlineDCHealthy(session))return;
+    if(typeof RTCPeerConnection!=='function'){onlineP2PFail(session,id);return;}
+    let link;
+    try{
+      link=onlineMakePeer(session,id);onlineAttachDC(session,id,link,link.pc.createDataChannel('game'));
+      const sdp=await link.pc.createOffer();if(!onlineCurrent(session)||session.links.get(id)!==link)return;
+      await link.pc.setLocalDescription(sdp);if(!onlineCurrent(session)||session.links.get(id)!==link)return;
+      onlineSignal(session,id,{kind:'offer',key:link.key,sdp:{type:sdp.type,sdp:sdp.sdp},seed:{appearance:onlineAppearance(),self:session.lastSelfEntry||null}});
+    }catch(_){if(onlineCurrent(session)&&link&&session.links.get(id)===link)onlineP2PFail(session,id);}
+  }
+  async function onlineHandleSignal(session,from,data){
+    if(!onlineCurrent(session)||!data||typeof data!=='object')return;
+    let link=session.links.get(from);
+    try{
+      if(data.kind==='p2p-fail'){if(session.isHost&&session.peers.has(from))onlineP2PFail(session,from);return;}
+      if(data.kind==='p2p-off'){
+        if(!session.isHost&&from===session.hostId){session.failedSignature=onlineSignature(session);closeOnlinePeer(session,from);onlineServerMode(session);sendOnlineInput(performance.now());}return;
+      }
+      if(data.kind==='p2p-retry'){if(!session.isHost&&from===session.hostId){session.failedSignature=null;onlineOffer(session);}return;}
+      if(typeof RTCPeerConnection!=='function')return;
+      if(data.kind==='offer'){
+        if(!session.isHost||!session.peers.has(from)||session.failedSignature===onlineSignature(session))return;
+        onlineEnsureSim(session);session.sim.addPeer(from,data.seed);link=onlineMakePeer(session,from,data.key);
+        await link.pc.setRemoteDescription(data.sdp);if(!onlineCurrent(session)||session.links.get(from)!==link)return;
+        await onlineFlushICE(session,from,link);if(!onlineCurrent(session)||session.links.get(from)!==link)return;
+        const sdp=await link.pc.createAnswer();if(!onlineCurrent(session)||session.links.get(from)!==link)return;
+        await link.pc.setLocalDescription(sdp);if(!onlineCurrent(session)||session.links.get(from)!==link)return;
+        onlineSignal(session,from,{kind:'answer',key:link.key,sdp:{type:sdp.type,sdp:sdp.sdp}});
+      }else if(data.kind==='answer'){
+        if(session.isHost||from!==session.hostId||!link||data.key&&data.key!==link.key)return;
+        await link.pc.setRemoteDescription(data.sdp);if(!onlineCurrent(session)||session.links.get(from)!==link)return;
+        await onlineFlushICE(session,from,link);
+      }else if(data.kind==='ice'){
+        if(from!==session.hostId&&!session.peers.has(from))return;
+        if(!link||data.key&&data.key!==link.key){const pending=session.pendingICE.get(from)||[];pending.push(data);session.pendingICE.set(from,pending.slice(-64));return;}
+        link.ice.push(data.candidate);if(link.pc.remoteDescription)await onlineFlushICE(session,from,link);
+      }
+    }catch(_){if(onlineCurrent(session)&&link&&session.links.get(from)===link)onlineP2PFail(session,from);}
+  }
+  function onlinePeersChanged(session){
+    session.humans=session.peers.size+1;updateRoomBadge();
+    if(session.failedSignature!==onlineSignature(session))session.failedSignature=null;
+    if(!session.isHost&&!onlineDCHealthy(session))onlineOffer(session);
+    else if(session.isHost&&!session.failedSignature)for(const id of session.peers)if(!session.links.has(id))onlineSignal(session,id,{kind:'p2p-retry'});
+  }
   function startOnline() {
     if(online&&!online.hasSnapshot)return;
     stopBgm();unlockAudio();rememberPlayer();disconnectOnline();
     const room=($('roomCode').value.trim().toUpperCase().replace(/[^A-Z0-9]/g,'')||'LOBBY').slice(0,8);
     $('roomCode').value=room;settings.set('room',room);
-    const name=$('name').value.trim()||'大肥鱼';
     connectionStatus('正在连接房间 '+room+'…','connecting');
     $('onlineButton').disabled=true;$('onlineButton').textContent='连接中…';$('cancelOnline').hidden=false;
-    if(typeof EventSource!=='function'){
+    if(typeof WebSocket!=='function'){
       disconnectOnline();connectionStatus('当前浏览器不支持联机连接，请换浏览器或先玩单机。','error');return;
     }
-    // 输入序号与动作队列属于本次会话，重连沿用。
-    const session={base:ONLINE_BASE,room,clientId:null,es:null,splitQueued:0,ejectQueued:false,lastSend:-Infinity,humans:1,hasSnapshot:false,state:'connecting',lastSnapshot:0,lastHeartbeat:performance.now(),retryCount:0,seq:0,lastAckSeq:0,lastSettledSeq:0,inputAborts:new Set()};
+    const session={base:ONLINE_BASE,room,clientId:null,ws:null,hostId:null,isHost:false,peers:new Set(),links:new Map(),pendingICE:new Map(),offerSeq:0,sim:null,mode:'ws',failedSignature:null,splitQueued:0,ejectQueued:false,lastSend:-Infinity,humans:1,hasSnapshot:false,state:'connecting',lastSnapshot:0,lastHeartbeat:performance.now(),retryCount:0,seq:0,lastAckSeq:0};
     online=session;
-    // 首连和续连始终携带完整外观，保留原房间码规则。
-    const streamURL=()=>ONLINE_BASE+'/events?'+new URLSearchParams({room,...onlineAppearance(),...(session.clientId?{clientId:session.clientId}:{})});
-    try {
-      session.es=new EventSource(streamURL());
-    } catch(_){disconnectOnline();connectionStatus('暂时无法建立连接，请稍后重试。','error');return;}
-    session.failTimer=setTimeout(()=>{
-      if(online!==session||session.hasSnapshot)return;
-      disconnectOnline();connectionStatus('连接超时，请重试；也可以先玩单机。','error');
-    },20000);
-    const bindStream=es=>{
-    session.es=es;
-    session.snapshotSeq=undefined;session.rawTime=undefined;session.snapshotTime=-Infinity;session.frames=[]; // 新流重置时钟与序号基线。
-    es.addEventListener('hello',event=>{
-      if(online!==session||session.es!==es)return;
-      try{
-        const hello=JSON.parse(event.data);
+    const failAfter=ms=>{clearTimeout(session.failTimer);session.failTimer=setTimeout(()=>{if(!onlineCurrent(session)||session.hasSnapshot)return;disconnectOnline();connectionStatus('连接超时，请重试；也可以先玩单机。','error');},ms);};
+    failAfter(20000);
+    const connect=()=>{
+      if(!onlineCurrent(session))return;
+      let ws;
+      const retry=()=>{
+        if(!onlineCurrent(session)||session.ws!==ws||session.retryTimer)return;
+        session.ws=null;try{ws?.close();}catch(_){}
+        session.retryCount=Math.min(6,session.retryCount+1);
+        session.retryTimer=setTimeout(()=>{session.retryTimer=null;if(!onlineCurrent(session))return;session.lastHeartbeat=performance.now();connect();},Math.min(8000,500*2**(session.retryCount-1)));
+        if(session.hasSnapshot){session.state='reconnecting';updateRoomBadge();}
+        else connectionStatus('服务器暂未响应，正在重试…可随时取消。','connecting');
+      };
+      try{ws=new WebSocket(ONLINE_BASE.replace(/^http/,'ws')+'/ws?'+new URLSearchParams({room:session.room,clientId:session.clientId||'',...onlineAppearance()}));session.ws=ws;session.retryWS=retry;}
+      catch(_){session.ws=ws;retry();return;}
+      ws.onclose=ws.onerror=retry;
+      ws.onmessage=event=>{
+        if(!onlineCurrent(session)||session.ws!==ws)return;
         session.lastHeartbeat=performance.now();
-        if(hello.clientId===undefined)return;
-        session.clientId=hello.clientId;
-        session.forceInput=true;session.lastSend=-Infinity;session.nextSend=0;
-        sendOnlineInput(performance.now());
-        if(!session.hasSnapshot)connectionStatus('已连接，正在同步星球地图…','connecting');
-      }catch(_){}
-    });
-    // 命名 ping 和普通消息 ping 都只刷新心跳，不进入快照解析。
-    es.addEventListener('ping',()=>{if(online===session&&session.es===es)session.lastHeartbeat=performance.now();});
-    es.onmessage=event=>{
-      if(online!==session||session.es!==es)return;
-      try{const data=JSON.parse(event.data);if(data?.type==='ping'){session.lastHeartbeat=performance.now();return;}applySnapshot(data);}catch(_){}
+        try{
+          const data=JSON.parse(event.data);if(!data||typeof data!=='object')return;
+          if(data.t==='ping'){onlineSend(ws,{t:'pong'});return;}
+          if(data.t==='welcome'){
+            if(data.clientId===undefined)return;
+            session.clientId=data.clientId;session.retryCount=0;
+            if(data.selfId!==undefined)session.selfId=data.selfId;
+            if(data.room!==undefined&&data.room!==session.room){session.room=data.room;$('roomCode').value=data.room;settings.set('room',data.room);updateRoomBadge();}
+            session.welcomeTick=data.tick;
+            onlineHostChanged(session,data.hostId,typeof data.isHost==='boolean'?data.isHost:data.hostId===session.clientId);
+            const oldPeers=JSON.stringify([...session.peers].sort());
+            session.peers=new Set((Array.isArray(data.peers)?data.peers:[]).filter(id=>id!==session.clientId));
+            for(const id of [...session.links.keys()])if(!session.peers.has(id)){closeOnlinePeer(session,id);session.sim?.removePeer(id);}
+            if(session.isHost&&session.p2pOffPending)session.p2pOffPending=!onlineSend(ws,{t:'p2p',on:false});
+            if(!session.isHost&&session.failHostPending===session.hostId&&onlineSignal(session,session.hostId,{kind:'p2p-fail'}))session.failHostPending=null;
+            if(session.mode==='host')onlineSend(ws,{t:'p2p',on:true});
+            if(session.mode==='dc'&&!onlineDCHealthy(session)){closeOnlinePeer(session,session.hostId);onlineServerMode(session);}
+            if(session.mode==='ws')session.resetSnapshotBaseline=true;
+            session.forceInput=true;session.lastSend=-Infinity;sendOnlineInput(performance.now());
+            if(!session.hasSnapshot){connectionStatus('已连接，正在同步星球地图…','connecting');if(!session.welcomeExtended){session.welcomeExtended=true;failAfter(15000);}}
+            if(session.hasSnapshot&&session.mode!=='ws'){session.state='connected';updateRoomBadge();}
+            if(oldPeers!==JSON.stringify([...session.peers].sort()))session.failedSignature=null;
+            onlinePeersChanged(session);
+            if(session.isHost)for(const link of session.links.values())if(link.dc?.readyState==='open')link.dc.onopen?.();
+          }else if(data.t==='ack'){
+            session.lastAckSeq=Math.max(session.lastAckSeq,Number.isFinite(data.ack)?data.ack:session.lastAckSeq,Number.isFinite(data.seq)?data.seq:session.lastAckSeq);
+          }else if(data.t==='p2p'){
+            if(session.isHost||data.hostId!==session.hostId)return;
+            if(data.on===true){
+              if(session.mode==='ws'&&!onlineDCHealthy(session)&&!session.links.has(session.hostId))void onlineOffer(session);
+            }else if(data.on===false){
+              if(session.mode==='dc')closeOnlinePeer(session,session.hostId);
+              onlineServerMode(session);sendOnlineInput(performance.now());
+            }
+          }else if(data.t==='peer-join'){
+            if(data.clientId!==session.clientId&&!session.peers.has(data.clientId)){session.peers.add(data.clientId);onlinePeersChanged(session);}
+          }else if(data.t==='peer-leave'){
+            session.peers.delete(data.clientId);session.pendingICE.delete(data.clientId);closeOnlinePeer(session,data.clientId);session.sim?.removePeer(data.clientId);
+            if(data.hostId!==undefined)onlineHostChanged(session,data.hostId);
+            else if(data.clientId===session.hostId)onlineHostChanged(session,null);
+            onlinePeersChanged(session);
+          }else if(data.t==='host'){
+            if(onlineHostChanged(session,data.hostId))onlinePeersChanged(session);
+          }else if(data.t==='signal'){
+            void onlineHandleSignal(session,data.from,data.data);
+          }else if(data.t==='state'){
+            if(session.mode==='host')return;
+            if(session.mode==='dc'){if(onlineDCHealthy(session))return;onlineP2PFail(session,session.hostId);}
+            applySnapshot(data,'ws');
+          }
+        }catch(_){}
+      };
     };
-    es.onerror=()=>{
-      if(online!==session||session.es!==es)return;
-      es.close();clearTimeout(session.retryTimer);
-      session.retryCount=Math.min(6,session.retryCount+1);
-      session.retryTimer=setTimeout(()=>{
-        session.retryTimer=null;
-        if(online!==session)return;
-        session.lastHeartbeat=performance.now();
-        try{bindStream(new EventSource(streamURL()));}
-        catch(_){es.onerror();}
-      },Math.min(8000,500*2**(session.retryCount-1)));
-      if(session.hasSnapshot){session.state='reconnecting';updateRoomBadge();}
-      else connectionStatus('服务器暂未响应，正在重试…可随时取消。','connecting');
-    };
-    };
-    bindStream(session.es);
+    connect();
     session.onVisible=()=>{
-      if(document.hidden||online!==session)return;
-      session.forceInput=true;session.lastSend=-Infinity;session.nextSend=0;
-      if(session.state==='reconnecting'||performance.now()-session.lastHeartbeat>4000){
-        session.state='reconnecting';updateRoomBadge();clearTimeout(session.retryTimer);session.retryTimer=null;session.lastHeartbeat=performance.now();
-        session.es?.close();
-        try{bindStream(new EventSource(streamURL()));}
-        catch(_){session.es?.onerror?.();}
+      if(document.hidden||!onlineCurrent(session))return;
+      session.forceInput=true;session.lastSend=-Infinity;
+      if(session.ws?.readyState!==1||session.mode==='ws'&&performance.now()-session.lastHeartbeat>4000){
+        if(!session.retryTimer)session.retryWS?.();
       }
       sendOnlineInput(performance.now());
     };
     document.addEventListener('visibilitychange',session.onVisible);
-    // 心跳独立于游戏帧运行，静默断流也主动关闭并按退避续连。
     session.heartbeatTimer=setInterval(()=>{
-      if(online!==session||document.hidden||session.retryTimer)return;
-      if(performance.now()-session.lastHeartbeat>4000)session.es?.onerror?.();
-    },1000);
+      if(!onlineCurrent(session))return;
+      if(session.mode==='dc'&&!onlineDCHealthy(session))onlineP2PFail(session,session.hostId);
+      if(document.hidden||session.retryTimer)return;
+      if(session.mode==='ws'&&performance.now()-session.lastHeartbeat>4000)session.retryWS?.();
+    },500);
   }
   $('onlineButton').addEventListener('click',startOnline);
   $('cancelOnline').addEventListener('click',()=>{disconnectOnline();connectionStatus('已取消连接，随时可以重新加入。');});
   $('connectionExit').addEventListener('click',mainMenu);
   $('roomCode').addEventListener('keydown',event=>{if(event.key==='Enter'){event.preventDefault();startOnline();}});
-  // 30Hz 常规发送，转向和动作立即发送；请求允许并发，旧结果不覆盖新结果。
+  // 30Hz 常规发送，转向和动作立即发送；不可用时动作回队。
   function sendOnlineInput(now) {
     if(!online||online.clientId===null)return;
     const session=online,move=!document.hidden?movement():{x:0,y:0};
@@ -2995,28 +3501,15 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
     session.forceInput=false;session.lastSend=now;session.sentX=move.x;session.sentY=move.y;session.sentEject=ejectHeld;
     const payload={id:session.clientId,clientId:session.clientId,dirX:move.x,dirY:move.y,x:move.x,y:move.y,split:session.splitQueued>0,eject:ejectHeld||session.ejectQueued,seq:++session.seq,ts:Date.now(),...onlineAppearance()};
     if(payload.split)session.splitQueued--;session.ejectQueued=false;
-    const controller=new AbortController();session.inputAborts.add(controller);
-    const timeout=setTimeout(()=>controller.abort(),3000);
-    fetch(session.base+'/input',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload),keepalive:true,signal:controller.signal})
-      .then(async response=>{
-        if(!response.ok)throw new Error('input');
-        // 空响应、纯文本和非 JSON 均视为传输成功，ack 仅做单调记录。
-        let ack=null;
-        try{const body=await response.text();try{const data=JSON.parse(body);ack=typeof data==='number'?data:data?.ack??data?.seq;}catch(_){if(body.trim()!==''&&Number.isFinite(Number(body)))ack=Number(body);}}catch(_){}
-        if(online!==session)return;
-        if(typeof ack==='string'&&ack.trim()!==''&&Number.isFinite(Number(ack)))ack=Number(ack);
-        if(Number.isFinite(ack)&&ack<=session.seq)session.lastAckSeq=Math.max(session.lastAckSeq,ack);
-        if(payload.seq>=session.lastSettledSeq){session.lastSettledSeq=payload.seq;session.inputFailures=0;}
-      })
-      .catch(()=>{
-        if(online!==session)return;
-        // 失败动作回队；旧请求失败不会触发重连或覆盖最新传输状态。
-        if(payload.split)session.splitQueued++;
-        if(payload.eject)session.ejectQueued=true;
-        if(payload.seq>=session.lastSettledSeq){session.lastSettledSeq=payload.seq;session.inputFailures=(session.inputFailures||0)+1;}
-      })
-      .finally(()=>{clearTimeout(timeout);session.inputAborts.delete(controller);});
+    let sent=false;
+    try{
+      if(session.isHost&&session.mode==='host'&&session.sim)sent=session.sim.inputFrom(session.clientId,payload);
+      else if(session.mode==='dc'&&session.links.get(session.hostId)?.dc?.readyState==='open')sent=onlineSend(session.links.get(session.hostId).dc,{t:'input',...payload});
+      else sent=onlineSend(session.ws,{t:'input',...payload});
+    }catch(_){}
+    if(!sent){if(payload.split)session.splitQueued++;if(payload.eject)session.ejectQueued=true;}
   }
+
   function mainMenu() {
     stopBgm();
     disconnectOnline();
