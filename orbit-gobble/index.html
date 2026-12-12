@@ -4,6 +4,10 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <meta name="theme-color" content="#0b1826">
+<meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+<meta http-equiv="Pragma" content="no-cache">
+<meta http-equiv="Expires" content="0">
+<!-- orbit-gobble v20261212-netlabel -->
 <title>球球星球</title>
 <style>
 :root{
@@ -695,7 +699,7 @@ h2{
 #leaderboard .rank-row.mine{background:transparent!important;color:#91ffe0;font-weight:800}
 #leaderboard .rank-row.mine::before{content:"";position:absolute;left:-6px;top:24%;bottom:24%;width:2px;border-radius:2px;background:#91ffe0;box-shadow:0 0 6px rgba(99,239,196,.65)}
 #leaderboard .rank-row.mine *{color:inherit}
-#netLatency{position:absolute;left:6px;right:6px;bottom:-12px;height:12px;line-height:12px;font-size:9px;text-align:right;pointer-events:none}
+#netLatency{display:none;margin-top:3px;padding:2px 4px 0;font-size:10px;line-height:14px;text-align:right;color:#91ffe0;font-weight:700;text-shadow:0 1px 2px #020711,0 0 5px rgba(2,7,17,.95);pointer-events:none}#netLatency:not(:empty){display:block}
 
 /* 球球大作战式改版（Codex 生成整合） */
 .duration-picker{display:flex;gap:4px;padding:4px;margin:12px 0 4px;border:1px solid rgba(173,199,255,.16);border-radius:14px;background:rgba(8,15,38,.58)}
@@ -3260,11 +3264,19 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
   function onlineSetMode(session,mode){session.mode=mode;if(onlineCurrent(session)){onlineNetStats.mode=mode;onlineNetStats.updatedAt=Date.now();}}
   function onlineLatency(){
     const session=online,node=$('netLatency');let text='';
-    if(session){const direct=session.mode==='dc'||session.mode==='host';
-      let rtt=direct?onlineNetStats.rttMs:session.wsRttMs;
-      if(direct&&session.isHost){const values=[...session.links.values()].filter(l=>l.dc?.readyState==='open').map(l=>l.rttMs).filter(Number.isFinite);rtt=values.length?Math.max(...values):null;}
-      text=(direct?'直连':'服务器')+(Number.isFinite(rtt)?' '+Math.round(rtt)+'ms':'');
-      if(!direct)onlineNetStats.rttMs=Number.isFinite(rtt)?rtt:null;
+    if(session){
+      const guests=session.isHost?[...session.links.values()].filter(l=>l.dc?.readyState==='open'):[];
+      if(session.isHost&&!guests.length){
+        const rtt=session.wsRttMs;
+        text='房主·等待'+(Number.isFinite(rtt)?' '+Math.round(rtt)+'ms':'');
+        onlineNetStats.rttMs=Number.isFinite(rtt)?rtt:null;
+      }else{
+        const direct=session.mode==='dc'||session.mode==='host';
+        let rtt=direct?onlineNetStats.rttMs:session.wsRttMs;
+        if(direct&&session.isHost){const values=guests.map(l=>l.rttMs).filter(Number.isFinite);rtt=values.length?Math.max(...values):session.wsRttMs;}
+        text=(direct?'直连':'服务器')+(Number.isFinite(rtt)?' '+Math.round(rtt)+'ms':'');
+        if(!direct)onlineNetStats.rttMs=Number.isFinite(rtt)?rtt:null;
+      }
     }
     if(node.textContent!==text)node.textContent=text;
   }
