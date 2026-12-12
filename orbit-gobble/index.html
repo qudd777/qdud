@@ -695,6 +695,7 @@ h2{
 #leaderboard .rank-row.mine{background:transparent!important;color:#91ffe0;font-weight:800}
 #leaderboard .rank-row.mine::before{content:"";position:absolute;left:-6px;top:24%;bottom:24%;width:2px;border-radius:2px;background:#91ffe0;box-shadow:0 0 6px rgba(99,239,196,.65)}
 #leaderboard .rank-row.mine *{color:inherit}
+#netLatency{position:absolute;left:6px;right:6px;bottom:-12px;height:12px;line-height:12px;font-size:9px;text-align:right;pointer-events:none}
 
 /* 球球大作战式改版（Codex 生成整合） */
 .duration-picker{display:flex;gap:4px;padding:4px;margin:12px 0 4px;border:1px solid rgba(173,199,255,.16);border-radius:14px;background:rgba(8,15,38,.58)}
@@ -1006,7 +1007,7 @@ body[data-theme="ocean"] .skin-preview{background-image:radial-gradient(circle a
     </div>
   </div>
   <button id="gearButton" class="icon-button" aria-label="设置" aria-haspopup="dialog" aria-controls="gearSettings" aria-expanded="false">⚙</button>
-  <div id="leaderboard" class="glass"><div class="board-title">星球排行榜</div><div id="rankRows"></div></div>
+  <div id="leaderboard" class="glass"><div class="board-title">星球排行榜</div><div id="rankRows"></div><div id="netLatency"></div></div>
     <div id="roomBadge" hidden></div>
   <button id="connectionExit" class="connection-exit" hidden>返回大厅</button>
   <div id="joystick" aria-hidden="true"><div id="joyKnob"></div></div>
@@ -3013,23 +3014,21 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
       while(room.foods.length<FOOD_TARGET)room.foods.push(food());
     }
     function snapshot(room,client){
+      const full=(client.snapshotFrame||0)%4===0;client.snapshotFrame=(client.snapshotFrame||0)+1;
       const self=client.actor,pos=self.cells.length?center(self):{x:SIZE/2,y:SIZE/2};
       const view=Math.min(1400,1150+radius(totalMass(self))*.5);
       const near=p=>Math.abs(p.x-pos.x)<=view&&Math.abs(p.y-pos.y)<=view;
       const players=room.actors.map(a=>{
-        const mass=totalMass(a),p=mass?center(a):{x:SIZE/2,y:SIZE/2};
-        return {id:a.id,name:a.name,x:Math.round(p.x),y:Math.round(p.y),r:Math.round(radius(mass)),mass:roundMass(mass),
+        return {id:a.id,name:a.name,
           color:a.color,pattern:a.pattern,theme:a.theme,rank:a.rank,bot:a.isBot,shield:roundMass(Math.max(0,a.shield-room.time)),
           cells:a.cells.map(c=>({x:Math.round(c.x),y:Math.round(c.y),r:Math.round(radius(c.mass)),mass:roundMass(c.mass)}))};
       });
       const timestamp=Date.now();
       return {t:'state',timestamp,ts:timestamp,time:+room.time.toFixed(2),tick:room.tick,seq:room.tick,ack:client.seq,selfId:self.id,clientId:client.id,
-        players,actors:players,
-        foods:room.foods.filter(near).map(f=>({x:Math.round(f.x),y:Math.round(f.y),mass:roundMass(f.mass),color:f.color})),
-        spikes:room.spikes.map(v=>{const {sr,need}=SPIKE_TIERS[v.tier];return {x:Math.round(v.x),y:Math.round(v.y),r:sr,
-          color:v.kind==='green'?'#2fe07c':'#ff4d4d',tier:v.tier,kind:v.kind,ready:v.readyAt===0,sr,need};}),
-        spores:room.spores.filter(near).map(p=>({x:Math.round(p.x),y:Math.round(p.y),r:Math.round(Math.sqrt(p.mass)*2*1.2),
-          mass:roundMass(p.mass),color:p.color,owner:p.owner})),
+        players,
+        foods:full?room.foods.filter(near).map(f=>[Math.round(f.x),Math.round(f.y),roundMass(f.mass),f.color]):undefined,
+        spikes:full?room.spikes.map(v=>[Math.round(v.x),Math.round(v.y),v.tier,v.kind==='red'?1:0,v.readyAt===0?1:0]):undefined,
+        spores:room.spores.filter(near).map(p=>[Math.round(p.x),Math.round(p.y),roundMass(p.mass),p.color,p.owner]),
         me:{eaten:self.eaten,kills:self.kills,peak:Math.floor(self.peak),message:room.time<self.messageUntil?self.message:''},
         humans:room.clients.size};
     }
@@ -3069,7 +3068,7 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
     let logicTimer=null,stateTimer=null,last=0,elapsed=0;
     return {addPeer,inputFrom,
       removePeer(id){const c=room.clients.get(id);if(c){room.actors=room.actors.filter(a=>a!==c.actor);room.clients.delete(id);}},
-      snapshotFor(id){const c=room.clients.get(id);return c?snapshot(room,c):null;},
+      snapshotFor(id,full=false){const c=room.clients.get(id);if(c&&full)c.snapshotFrame=0;return c?snapshot(room,c):null;},
       start(){if(logicTimer!==null)return;last=performance.now();elapsed=0;
         logicTimer=setInterval(()=>{try{const now=performance.now();elapsed=Math.min(.1,elapsed+Math.max(0,(now-last)/1000));last=now;let steps=0;while(elapsed>=1/30&&steps++<3){simulate(room,1/30);elapsed-=1/30;}}catch(_){}},1000/30);
         stateTimer=setInterval(()=>{try{broadcast();}catch(_){}},1000/20);
@@ -3079,8 +3078,8 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
   }
   function disconnectOnline() {
     const session=online;online=null;
-    if(session){clearTimeout(session.failTimer);clearTimeout(session.retryTimer);clearInterval(session.heartbeatTimer);document.removeEventListener('visibilitychange',session.onVisible);session.sim?.stop();for(const id of [...session.links.keys()])closeOnlinePeer(session,id);try{session.ws?.close();}catch(_){}}
-    onlineClearPairStats();onlineNetStats.mode='ws';
+    if(session){onlineResetRetry(session);clearInterval(session.latencyTimer);clearInterval(session.pingTimer);clearTimeout(session.failTimer);clearTimeout(session.retryTimer);clearInterval(session.heartbeatTimer);document.removeEventListener('visibilitychange',session.onVisible);session.sim?.stop();for(const id of [...session.links.keys()])closeOnlinePeer(session,id);try{session.ws?.close();}catch(_){}}
+    onlineClearPairStats();onlineNetStats.mode='ws';onlineLatency();
     $('onlineButton').disabled=false;$('onlineButton').textContent='加入联机';
     $('cancelOnline').hidden=true;$('roomBadge').hidden = true;$('connectionExit').hidden=true;
     $('timerLabel').textContent = '剩余时间';
@@ -3106,7 +3105,7 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
   // 食物缺省保留，增量同时支持标识与坐标删除。
   function onlineFoods(value,previous){
     if(value===undefined||value===null)return previous;
-    const normalize=list=>list.filter(f=>f&&Number.isFinite(f.x)&&Number.isFinite(f.y)).map(f=>{
+    const normalize=list=>list.map(f=>Array.isArray(f)?{x:f[0],y:f[1],mass:f[2],color:f[3]}:f).filter(f=>f&&Number.isFinite(f.x)&&Number.isFinite(f.y)).map(f=>{
       if(Number.isFinite(f.mass)&&f.color)return f;
       return {id:f.id,x:f.x,y:f.y,r:f.r,mass:onlineNumber(f.mass,Number.isFinite(f.r)?(f.r/2.1)**2:3),color:f.color||PALETTE[0]};
     });
@@ -3132,6 +3131,8 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
   }
   function applySnapshot(snap,transport='ws') {
     if(!online||!snap||snap.type==='ping')return false;
+    if((online.snapshotSource!==transport||online.resetSnapshotBaseline)&&(!Array.isArray(snap.foods)||!Array.isArray(snap.spikes)))return false;
+    snap={...snap,spikes:Array.isArray(snap.spikes)?snap.spikes.map(v=>Array.isArray(v)?{x:v[0],y:v[1],tier:v[2],kind:v[3]?'red':'green',ready:!!v[4]}:v):online.lastRawSnapshot?.spikes,spores:Array.isArray(snap.spores)?snap.spores.map(p=>Array.isArray(p)?{x:p[0],y:p[1],mass:p[2],color:p[3],owner:p[4],r:Math.round(Math.sqrt(p[2])*2*1.2)}:p):online.lastRawSnapshot?.spores};
     const source=Array.isArray(snap.players)?snap.players:snap.actors;
     if(!Array.isArray(source))return false;
     const now=performance.now(),rawTime=Number.isFinite(snap.timestamp)?snap.timestamp:Number.isFinite(snap.ts)?snap.ts:snap.t==='state'?null:Number.isFinite(snap.t)?snap.t:null;
@@ -3256,7 +3257,27 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
   const onlineCurrent=session=>online===session;
   const onlineNetStats=window.__orbitNetStats={mode:'ws',selectedPairType:null,localCandidateType:null,remoteCandidateType:null,rttMs:null,peerId:null,connectionState:null,iceConnectionState:null,updatedAt:Date.now()};
   function onlineClearPairStats(){Object.assign(onlineNetStats,{selectedPairType:null,localCandidateType:null,remoteCandidateType:null,rttMs:null,peerId:null,connectionState:null,iceConnectionState:null,updatedAt:Date.now()});}
-  function onlineSetMode(session,mode){session.mode=mode;if(onlineCurrent(session)){onlineNetStats.mode=mode==='ws'?'ws':'p2p';onlineNetStats.updatedAt=Date.now();}}
+  function onlineSetMode(session,mode){session.mode=mode;if(onlineCurrent(session)){onlineNetStats.mode=mode;onlineNetStats.updatedAt=Date.now();}}
+  function onlineLatency(){
+    const session=online,node=$('netLatency');let text='';
+    if(session){const direct=session.mode==='dc'||session.mode==='host';
+      let rtt=direct?onlineNetStats.rttMs:session.wsRttMs;
+      if(direct&&session.isHost){const values=[...session.links.values()].filter(l=>l.dc?.readyState==='open').map(l=>l.rttMs).filter(Number.isFinite);rtt=values.length?Math.max(...values):null;}
+      text=(direct?'直连':'服务器')+(Number.isFinite(rtt)?' '+Math.round(rtt)+'ms':'');
+      if(!direct)onlineNetStats.rttMs=Number.isFinite(rtt)?rtt:null;
+    }
+    if(node.textContent!==text)node.textContent=text;
+  }
+  function onlineResetRetry(session){clearTimeout(session.p2pRetryTimer);session.p2pRetryTimer=null;session.p2pRetryStep=0;session.failedSignature=null;}
+  function onlineScheduleRetry(session){
+    if(!onlineCurrent(session)||session.isHost||!session.hostId||session.p2pRetryTimer)return;
+    const signature=onlineSignature(session),delay=[6000,15000,30000,60000][Math.min(session.p2pRetryStep||0,3)];
+    session.p2pRetryStep=(session.p2pRetryStep||0)+1;
+    session.p2pRetryTimer=setTimeout(()=>{session.p2pRetryTimer=null;
+      if(!onlineCurrent(session)||signature!==onlineSignature(session)||session.isHost||onlineDCHealthy(session))return;
+      session.failedSignature=null;void onlineOffer(session);
+    },delay);
+  }
   function onlinePeerStats(session,id,link){
     clearTimeout(link.statsTimer);const epoch=link.statsEpoch=(link.statsEpoch||0)+1,pc=link.pc;
     const current=()=>onlineCurrent(session)&&session.links.get(id)===link&&link.statsEpoch===epoch;
@@ -3268,21 +3289,23 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
       let pair=null;reports.forEach(r=>{if(r.type==='candidate-pair'&&(r.selected||r.nominated&&r.state==='succeeded')&&(!pair||r.selected))pair=r;});
       const type=r=>['host','srflx','relay','prflx'].includes(r?.candidateType)?r.candidateType:null;
       const local=type(reports.get(pair?.localCandidateId)),remote=type(reports.get(pair?.remoteCandidateId));
+      link.rttMs=Number.isFinite(pair?.currentRoundTripTime)?pair.currentRoundTripTime*1000:null;
       Object.assign(onlineNetStats,{selectedPairType:local&&remote?local+'-'+remote:null,localCandidateType:local,remoteCandidateType:remote,rttMs:Number.isFinite(pair?.currentRoundTripTime)?pair.currentRoundTripTime*1000:null,peerId:id,connectionState:pc.connectionState,iceConnectionState:pc.iceConnectionState,updatedAt:Date.now()});
-    }catch(_){}if(current()&&connected())link.statsTimer=setTimeout(sample,2000);};
+    }catch(_){}if(current()&&connected())link.statsTimer=setTimeout(sample,1000);};
     void sample();
   }
   function onlineSend(channel,data){try{if(channel?.readyState!==1&&channel?.readyState!=='open')return false;channel.send(JSON.stringify(data));return true;}catch(_){return false;}}
   function onlineSignal(session,to,data){return onlineCurrent(session)&&onlineSend(session.ws,{t:'signal',to,data});}
   function onlineSignature(session){return JSON.stringify([session.hostId,[...session.peers].sort()]);}
   function closeOnlinePeer(session,id){
+    clearTimeout(session.p2pRetryTimer);session.p2pRetryTimer=null;
     const link=session.links.get(id);if(!link)return;
-    session.links.delete(id);clearTimeout(link.timer);clearTimeout(link.iceTimer);clearTimeout(link.statsTimer);link.statsEpoch=(link.statsEpoch||0)+1;link.outICE.length=0;
+    session.links.delete(id);clearTimeout(link.timer);clearTimeout(link.statsTimer);link.statsEpoch=(link.statsEpoch||0)+1;
     if(onlineNetStats.peerId===id)onlineClearPairStats();
     try{link.dc?.close();}catch(_){}try{link.pc.close();}catch(_){}
   }
   function onlineDCHealthy(session){const link=session.links.get(session.hostId);return link?.dc?.readyState==='open'&&performance.now()-(link.lastState||0)<2500;}
-  function onlineServerMode(session){onlineSetMode(session,'ws');session.resetSnapshotBaseline=true;session.forceInput=true;session.lastSend=-Infinity;}
+  function onlineServerMode(session){onlineSetMode(session,'ws');onlineSend(session.ws,{t:'baseline'});session.resetSnapshotBaseline=true;session.forceInput=true;session.lastSend=-Infinity;}
   function onlineP2PFail(session,peerId){
     if(!onlineCurrent(session))return;
     session.failedSignature=onlineSignature(session);
@@ -3298,10 +3321,11 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
       closeOnlinePeer(session,session.hostId);onlineServerMode(session);
       const host=peerId||session.hostId;session.failHostPending=onlineSignal(session,host,{kind:'p2p-fail'})?null:host;
     }
-    sendOnlineInput(performance.now());
+    onlineScheduleRetry(session);sendOnlineInput(performance.now());
   }
   function onlineHostChanged(session,hostId,isHost){
     if(session.hostId===hostId){if(typeof isHost==='boolean')session.isHost=isHost;return false;}
+    onlineResetRetry(session);session.offerTimes?.clear();
     session.sim?.stop();session.sim=null;
     for(const id of [...session.links.keys()])closeOnlinePeer(session,id);
     session.pendingICE.clear();session.p2pOffPending=false;session.failHostPending=null;session.hostId=hostId;session.isHost=typeof isHost==='boolean'?isHost:hostId===session.clientId;session.failedSignature=null;
@@ -3310,8 +3334,8 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
   function onlineBroadcast(session){
     if(!onlineCurrent(session)||session.mode!=='host'||!session.sim)return;
     try{
-      applySnapshot(session.sim.snapshotFor(session.clientId),'host');
-      for(const [id,link] of session.links){if(link.dc?.readyState==='open'&&link.dc.bufferedAmount<=256*1024)onlineSend(link.dc,session.sim.snapshotFor(id));}
+      applySnapshot(session.sim.snapshotFor(session.clientId,session.resetSnapshotBaseline),'host');
+      for(const [id,link] of session.links){if(link.dc?.readyState==='open'&&link.dc.bufferedAmount<=256*1024){if(onlineSend(link.dc,session.sim.snapshotFor(id,link.fullSnapshot)))link.fullSnapshot=false;}}
     }catch(_){}
   }
   function onlineEnsureSim(session){
@@ -3321,7 +3345,7 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
     if(!onlineCurrent(session)||session.links.get(id)!==link){try{dc.close();}catch(_){}return;}
     link.dc=dc;
     const current=()=>onlineCurrent(session)&&session.links.get(id)===link&&link.dc===dc;
-    dc.onopen=()=>{if(!current())return;try{
+    dc.onopen=()=>{if(!current())return;onlineResetRetry(session);try{
       if(session.isHost){
         clearTimeout(link.timer);onlineEnsureSim(session);
         if(session.mode!=='host'){
@@ -3337,7 +3361,7 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
       if(session.isHost){if(data.t==='input')session.sim?.inputFrom(id,data);}
       else if(id===session.hostId&&data.t==='state'){
         const oldMode=session.mode;if(oldMode!=='dc')session.resetSnapshotBaseline=true;
-        if(applySnapshot(data,'dc')){link.lastState=performance.now();clearTimeout(link.timer);onlineSetMode(session,'dc');session.forceInput=true;if(oldMode!=='dc')sendOnlineInput(performance.now());}
+        if(applySnapshot(data,'dc')){link.lastState=performance.now();clearTimeout(link.timer);onlineResetRetry(session);onlineSetMode(session,'dc');session.forceInput=true;if(oldMode!=='dc')sendOnlineInput(performance.now());}
       }
     }catch(_){}};
     dc.onclose=dc.onerror=()=>{if(!current())return;onlineP2PFail(session,id);};
@@ -3345,25 +3369,19 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
   }
   function onlineMakePeer(session,id,key){
     closeOnlinePeer(session,id);
-    // 小候选池提前收集，4 兼顾建链速度和多 peer 的资源开销；保留全部候选类型。
-    const pc=new RTCPeerConnection({iceTransportPolicy:'all',iceCandidatePoolSize:4,iceServers:[{urls:'stun:stun.l.google.com:19302'},{urls:'stun:stun1.l.google.com:19302'}]});
-    const link={pc,key:key||session.clientId+':'+(++session.offerSeq),dc:null,ice:[],outICE:[],iceTimer:null,iceReady:false,statsTimer:null,statsEpoch:0,lastState:0,timer:null};session.links.set(id,link);
+    // 小候选池提前收集；保留 ICE 默认候选优先级。
+    const pc=new RTCPeerConnection({iceTransportPolicy:'all',iceCandidatePoolSize:2,iceServers:[{urls:'stun:stun.miwifi.com:3478'},{urls:'stun:stun.qq.com:3478'},{urls:'stun:stun.chat.bilibili.com:3478'}]});
+    const link={pc,key:key||session.clientId+':'+(++session.offerSeq),dc:null,ice:[],fullSnapshot:true,statsTimer:null,statsEpoch:0,lastState:0,timer:null};session.links.set(id,link);
     const pending=session.pendingICE.get(id);session.pendingICE.delete(id);if(pending)link.ice=pending.filter(v=>!v.key||v.key===link.key).map(v=>v.candidate);
     const current=()=>onlineCurrent(session)&&session.links.get(id)===link;
     const sendICE=candidate=>{if(current())onlineSignal(session,id,{kind:'ice',key:link.key,candidate});};
-    const flushICE=()=>{clearTimeout(link.iceTimer);link.iceTimer=null;if(!current()){link.outICE.length=0;return;}link.iceReady=true;for(const candidate of link.outICE.splice(0))sendICE(candidate);};
-    // ICE 默认 type preference 为 host > srflx > relay；不改写 priority，最终由 ICE 选择候选对。
-    // host（包括 mDNS）立即发送；其余最多等 300ms，首个 host 或收集结束即按序刷出。
-    pc.onicecandidate=event=>{if(!current())return;if(!event.candidate){flushICE();return;}try{
-      const candidate=event.candidate.toJSON(),host=event.candidate.type==='host'||/\btyp host\b/.test(candidate.candidate||'');
-      if(host){sendICE(candidate);flushICE();}else if(link.iceReady)sendICE(candidate);
-      else{link.outICE.push(candidate);if(link.iceTimer===null)link.iceTimer=setTimeout(flushICE,300);}
-    }catch(_){}};
+    // 纯 trickle：所有候选产生后立即发送，不改写 priority。
+    pc.onicecandidate=event=>{if(!current()||!event.candidate)return;try{sendICE(event.candidate.toJSON());}catch(_){}};
     pc.ondatachannel=event=>{if(current())onlineAttachDC(session,id,link,event.channel);};
     pc.onconnectionstatechange=()=>{if(!current())return;onlinePeerStats(session,id,link);if(['failed','closed'].includes(pc.connectionState))onlineP2PFail(session,id);};
     pc.oniceconnectionstatechange=()=>{if(current())onlinePeerStats(session,id,link);};
     // 房主建链超时与收到 p2p-fail 同样处理，全房回退。
-    link.timer=setTimeout(()=>{if(current())onlineP2PFail(session,id);},5000);
+    link.timer=setTimeout(()=>{if(current())onlineP2PFail(session,id);},4000);
     return link;
   }
   async function onlineFlushICE(session,id,link){
@@ -3371,7 +3389,7 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
   }
   async function onlineOffer(session){
     const id=session.hostId;
-    if(!onlineCurrent(session)||session.isHost||!id||id===session.clientId||session.failedSignature===onlineSignature(session)||onlineDCHealthy(session))return;
+    if(!onlineCurrent(session)||session.isHost||!id||id===session.clientId||session.failedSignature===onlineSignature(session)||onlineDCHealthy(session)||session.links.has(id))return;
     if(typeof RTCPeerConnection!=='function'){onlineP2PFail(session,id);return;}
     let link;
     try{
@@ -3387,12 +3405,15 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
     try{
       if(data.kind==='p2p-fail'){if(session.isHost&&session.peers.has(from))onlineP2PFail(session,from);return;}
       if(data.kind==='p2p-off'){
-        if(!session.isHost&&from===session.hostId){session.failedSignature=onlineSignature(session);closeOnlinePeer(session,from);onlineServerMode(session);sendOnlineInput(performance.now());}return;
+        if(!session.isHost&&from===session.hostId){if(session.mode==='ws'&&session.p2pRetryTimer&&!session.links.has(from))return;session.failedSignature=onlineSignature(session);closeOnlinePeer(session,from);onlineServerMode(session);onlineScheduleRetry(session);sendOnlineInput(performance.now());}return;
       }
-      if(data.kind==='p2p-retry'){if(!session.isHost&&from===session.hostId){session.failedSignature=null;onlineOffer(session);}return;}
+      if(data.kind==='p2p-retry'){if(!session.isHost&&from===session.hostId&&!session.p2pRetryTimer&&!session.failedSignature){onlineOffer(session);}return;}
       if(typeof RTCPeerConnection!=='function')return;
       if(data.kind==='offer'){
-        if(!session.isHost||!session.peers.has(from)||session.failedSignature===onlineSignature(session))return;
+        if(!session.isHost||!session.peers.has(from)||!data.key)return;
+        const previousOffer=session.offerTimes.get(from),now=performance.now();
+        if(previousOffer&&(previousOffer.key===data.key||now-previousOffer.time<5000))return;
+        session.offerTimes.set(from,{key:data.key,time:now});session.failedSignature=null;
         onlineEnsureSim(session);session.sim.addPeer(from,data.seed);link=onlineMakePeer(session,from,data.key);
         await link.pc.setRemoteDescription(data.sdp);if(!onlineCurrent(session)||session.links.get(from)!==link)return;
         await onlineFlushICE(session,from,link);if(!onlineCurrent(session)||session.links.get(from)!==link)return;
@@ -3412,7 +3433,8 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
   }
   function onlinePeersChanged(session){
     session.humans=session.peers.size+1;updateRoomBadge();
-    if(session.failedSignature!==onlineSignature(session))session.failedSignature=null;
+    const signature=onlineSignature(session);
+    if(session.retrySignature!==signature){onlineResetRetry(session);session.retrySignature=signature;}
     if(!session.isHost&&!onlineDCHealthy(session))onlineOffer(session);
     else if(session.isHost&&!session.failedSignature)for(const id of session.peers)if(!session.links.has(id))onlineSignal(session,id,{kind:'p2p-retry'});
   }
@@ -3426,7 +3448,7 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
     if(typeof WebSocket!=='function'){
       disconnectOnline();connectionStatus('当前浏览器不支持联机连接，请换浏览器或先玩单机。','error');return;
     }
-    const session={base:ONLINE_BASE,room,clientId:null,ws:null,hostId:null,isHost:false,peers:new Set(),links:new Map(),pendingICE:new Map(),offerSeq:0,sim:null,mode:'ws',failedSignature:null,splitQueued:0,ejectQueued:false,lastSend:-Infinity,humans:1,hasSnapshot:false,state:'connecting',lastSnapshot:0,lastHeartbeat:performance.now(),retryCount:0,seq:0,lastAckSeq:0};
+    const session={base:ONLINE_BASE,room,clientId:null,ws:null,hostId:null,isHost:false,peers:new Set(),links:new Map(),pendingICE:new Map(),offerTimes:new Map(),offerSeq:0,sim:null,mode:'ws',failedSignature:null,splitQueued:0,ejectQueued:false,lastSend:-Infinity,humans:1,hasSnapshot:false,state:'connecting',lastSnapshot:0,lastHeartbeat:performance.now(),retryCount:0,seq:0,lastAckSeq:0};
     online=session;
     const failAfter=ms=>{clearTimeout(session.failTimer);session.failTimer=setTimeout(()=>{if(!onlineCurrent(session)||session.hasSnapshot)return;disconnectOnline();connectionStatus('连接超时，请重试；也可以先玩单机。','error');},ms);};
     failAfter(20000);
@@ -3450,6 +3472,7 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
         try{
           const data=JSON.parse(event.data);if(!data||typeof data!=='object')return;
           if(data.t==='ping'){onlineSend(ws,{t:'pong'});return;}
+          if(data.t==='pong'){if(Number.isFinite(data.ts)&&data.ts===session.pingTS){session.wsRttMs=Math.max(0,Date.now()-data.ts);session.pingTS=null;}return;}
           if(data.t==='welcome'){
             if(data.clientId===undefined)return;
             session.clientId=data.clientId;session.retryCount=0;
@@ -3464,7 +3487,7 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
             if(!session.isHost&&session.failHostPending===session.hostId&&onlineSignal(session,session.hostId,{kind:'p2p-fail'}))session.failHostPending=null;
             if(session.mode==='host')onlineSend(ws,{t:'p2p',on:true});
             if(session.mode==='dc'&&!onlineDCHealthy(session)){closeOnlinePeer(session,session.hostId);onlineServerMode(session);}
-            if(session.mode==='ws')session.resetSnapshotBaseline=true;
+            if(session.mode==='ws'){session.resetSnapshotBaseline=true;onlineSend(ws,{t:'baseline'});}
             session.forceInput=true;session.lastSend=-Infinity;sendOnlineInput(performance.now());
             if(!session.hasSnapshot){connectionStatus('已连接，正在同步星球地图…','connecting');if(!session.welcomeExtended){session.welcomeExtended=true;failAfter(15000);}}
             if(session.hasSnapshot&&session.mode!=='ws'){session.state='connected';updateRoomBadge();}
@@ -3501,6 +3524,8 @@ function draw(g,ctx,w,h,dt=1/60,renderTime=g.time) {
       };
     };
     connect();
+    session.latencyTimer=setInterval(onlineLatency,1000);
+    session.pingTimer=setInterval(()=>{if(onlineCurrent(session)&&session.ws?.readyState===1){session.pingTS=Date.now();onlineSend(session.ws,{t:'ping',ts:session.pingTS});}},2000);
     session.onVisible=()=>{
       if(document.hidden||!onlineCurrent(session))return;
       session.forceInput=true;session.lastSend=-Infinity;
